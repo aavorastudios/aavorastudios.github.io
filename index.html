@@ -312,7 +312,7 @@ function leaveDates(l){const out=[];for(const d of range(l.from,l.to)){if(!isSun
 const leaveWeight=l=>l.type==='half'?0.5:1;
 function allocate(l){const st=staffById(l.sid);const used={};const alloc={};const w=leaveWeight(l);
   for(const d of leaveDates(l)){const ly=leaveYear(st,d);if(used[ly.start]==null)used[ly.start]=paidUsedRange(l.sid,ly.start,ly.end,l.id);
-    const avail=Math.max(0,earnedBy(st,d)-used[ly.start]);const paid=l.type==='half'?0:Math.min(w,avail); /* paid leave counts only full days */ used[ly.start]+=paid;alloc[d]={w,paid}}
+    const avail=Math.max(0,earnedBy(st,d)-used[ly.start]);const paid=(l.type==='half'||l.pay==='unpaid')?0:Math.min(w,avail); /* paid leave: full days only, and only when asked for */ used[ly.start]+=paid;alloc[d]={w,paid}}
   return alloc}
 // From 1 Dec 2026 a halfday leave is never paid, even if it was approved as paid before this rule (stored data is not changed)
 const HALF_UNPAID_FROM='2026-12-01';
@@ -730,7 +730,7 @@ function leaveTable(list,admin){
   list.map(l=>{const s=staffById(l.sid)||{start:'11:00',end:'19:00'};const days=leaveDates(l).length*leaveWeight(l);
     const paid=l.alloc?Object.keys(l.alloc).reduce((a,d)=>a+allocPaid(l,d),0):null;
     const st=l.status==='pending'?'<span class="pill p-warn">Waiting for approval</span>':l.status==='approved'?'<span class="pill p-ok">Approved</span><div class="small muted">'+paid+' paid · '+(days-paid)+' unpaid</div>':'<span class="pill p-bad">Not approved</span>';
-    return '<tr>'+(admin?'<td><b>'+esc(s.name||'?')+'</b></td>':'')+'<td class="mono">'+fdshort(l.from)+(l.to!==l.from?' – '+fdshort(l.to):'')+'<div class="small muted">'+days+' day'+(days===1?'':'s')+'</div></td><td>'+(l.type==='half'?'Halfday<div class="small muted">'+esc(halfLabel(s,l.half))+'</div>':'Full day')+'</td><td>'+esc(l.reason)+'</td><td>'+st+(l.by?'<div class="small muted">by '+esc(l.by)+'</div>':'')+'</td>'+
+    return '<tr>'+(admin?'<td><b>'+esc(s.name||'?')+'</b></td>':'')+'<td class="mono">'+fdshort(l.from)+(l.to!==l.from?' – '+fdshort(l.to):'')+'<div class="small muted">'+days+' day'+(days===1?'':'s')+'</div></td><td>'+(l.type==='half'?'Halfday<div class="small muted">'+esc(halfLabel(s,l.half))+'</div>':'Full day<div class="small muted">'+(l.pay==='unpaid'?'Unpaid leave asked':'Paid leave asked')+'</div>')+'</td><td>'+esc(l.reason)+'</td><td>'+st+(l.by?'<div class="small muted">by '+esc(l.by)+'</div>':'')+'</td>'+
     (admin?'<td>'+(l.status==='pending'?'<div class="row" style="gap:6px;flex-wrap:nowrap"><button class="btn sm ok" data-act="lApprove" data-id="'+l.id+'">Approve</button><button class="btn sm bad" data-act="lReject" data-id="'+l.id+'">Not approve</button></div>':'')+'</td>':'')+'</tr>'}).join('')+'</tbody></table></div>'}
 function shiftTable(list,admin){
   if(!list.length)return '<div class="empty">No shift changes yet.</div>';
@@ -766,10 +766,11 @@ function sLeave(){
 function leaveFormModal(){const t=today();const s=me();
   ui.modal=()=>'<form class="stack" data-form="leave"><div class="spread"><h2>Apply for leave</h2><button type="button" class="btn sm" data-act="close">Close</button></div>'+
   '<label class="f">Leave type<select id="lv-type" name="kind" data-chg="leaveType"><option value="full">Full day leave</option><option value="half">Halfday leave</option></select></label>'+
+  '<label class="f" id="lvPayWrap">Paid or unpaid<select id="lv-pay" name="pay"><option value="paid">Paid leave (uses your paid leave – '+balance(s,t).available+' available now)</option><option value="unpaid">Unpaid leave (keeps your paid leave)</option></select></label>'+
   '<label class="f" id="lvHalfWrap" hidden>Which half<select id="lv-half" name="half"><option value="first">'+esc(halfLabel(s,'first'))+'</option><option value="second">'+esc(halfLabel(s,'second'))+'</option></select></label>'+
   '<div class="grid g2"><label class="f" id="lvFromLbl">From<input id="lv-from" name="from" type="date" required value="'+t+'"></label><label class="f" id="lvToWrap">To<input id="lv-to" name="to" type="date" required value="'+t+'"></label></div>'+
-  '<label class="f">Reason<textarea id="lv-reason" name="reason" required></textarea></label><p class="small muted" style="margin:0">Sundays and holidays are not counted as leave. Paid leave covers full days only; a halfday leave is unpaid.</p><button class="btn primary" type="submit">Send request</button></form>';render()}
-function syncLeaveForm(){const el=document.getElementById('lv-type');if(!el)return;const full=el.value==='full';const w=document.getElementById('lvToWrap');w.hidden=!full;w.querySelector('input').required=full;document.getElementById('lvHalfWrap').hidden=full;document.getElementById('lvFromLbl').firstChild.textContent=full?'From':'Date'}
+  '<label class="f">Reason<textarea id="lv-reason" name="reason" required></textarea></label><p class="small muted" style="margin:0">Sundays and holidays are not counted as leave. Paid leave covers full days only; a halfday leave is unpaid. If paid leave runs out, the extra days count as unpaid.</p><button class="btn primary" type="submit">Send request</button></form>';render()}
+function syncLeaveForm(){const el=document.getElementById('lv-type');if(!el)return;const full=el.value==='full';const w=document.getElementById('lvToWrap');w.hidden=!full;w.querySelector('input').required=full;document.getElementById('lvHalfWrap').hidden=full;const pw=document.getElementById('lvPayWrap');if(pw)pw.hidden=!full;document.getElementById('lvFromLbl').firstChild.textContent=full?'From':'Date'}
 function syncClientSel(){const el=document.getElementById('tk-client');if(!el)return;document.getElementById('newClientWrap').hidden=el.value!=='__new'}
 
 /* ---------- holidays ---------- */
@@ -1049,7 +1050,7 @@ document.addEventListener('submit',async e=>{
   if(k==='leave'){
     const half=v.kind==='half'?v.half:null;const to=half?v.from:v.to;
     if(to<v.from){toast('"To" date must be on or after "From" date');return}
-    const l={sid:ui.user.sid,from:v.from,to,type:half?'half':'full',half,reason:v.reason.trim(),status:'pending',applied:today()};
+    const l={sid:ui.user.sid,from:v.from,to,type:half?'half':'full',half,pay:half?'unpaid':(v.pay==='unpaid'?'unpaid':'paid'),reason:v.reason.trim(),status:'pending',applied:today()};
     if(!leaveDates(l).length){toast('These dates are only Sundays or holidays');return}
     const ok=await run(async()=>{await addDoc(collection(db,'leaves'),l);log(l.sid,'Applied for '+(half?'halfday':'leave')+': '+fdshort(l.from)+(l.to!==l.from?' – '+fdshort(l.to):''));return true},'Leave request sent');
     if(ok){ui.modal=null;render()}return}
