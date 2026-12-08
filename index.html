@@ -212,6 +212,9 @@ const otAmount=(min,rate)=>Math.round(otUnits(min)*rate);
 const earlyCut=min=>min<=EARLY_GRACE?0:Math.ceil((min-EARLY_GRACE)/60)*EARLY_CUT_PER_HOUR;
 const lateCut=min=>min>LATE_GRACE?Math.ceil(min/60)*LATE_CUT_PER_HOUR:0; // 11:21–12:00 = ₹200, 12:01–1:00 = ₹400, …
 const lateOtShift=min=>min>LATE_GRACE?Math.ceil(min/60)*60:0; // a late day: overtime starts this many minutes after shift end
+// Rules before 1 Dec 2026 (kept so old months are not recalculated): latemark from 20 min, ₹200 per full hour from 1 hour, no overtime shift
+const NEW_LATE_RULES_FROM='2026-12-01';
+const oldLateCut=min=>min>=60?Math.floor(min/60)*LATE_CUT_PER_HOUR:0;
 const midOf=st=>Math.round((toMin(st.start)+toMin(st.end))/2);
 const halfLabel=(st,h)=>h==='first'?'First half ('+t12(st.start)+' – '+t12(fromMin(midOf(st)))+')':'Second half ('+t12(fromMin(midOf(st)))+' – '+t12(st.end)+')';
 
@@ -331,9 +334,9 @@ function dayInfo(st,d){
   const sMin=toMin(st.start),eMin=toMin(st.end),mid=midOf(st);
   const effS=half==='first'?mid:sMin,effE=half==='second'?mid:eMin;info.effS=effS;info.effE=effE;
   if(!r||!r.in){if(d===t){info.kind='notyet';return info}if(lv){info.kind='leave';info.missedHalf=true;return info}info.kind='absent';return info}
-  info.kind='present';info.lateMin=Math.max(0,toMin(r.in)-effS);info.late=info.lateMin>LATE_GRACE;info.lateCut=lateCut(info.lateMin);
+  info.kind='present';info.lateMin=Math.max(0,toMin(r.in)-effS);const nr=d>=NEW_LATE_RULES_FROM;info.late=nr?info.lateMin>LATE_GRACE:info.lateMin>=LATE_GRACE;info.lateCut=nr?lateCut(info.lateMin):oldLateCut(info.lateMin);
   if(r.out){const o=toMin(r.out);if(o<effE){info.earlyMin=effE-o;info.earlyCut=earlyCut(info.earlyMin)}
-    if(half!=='second'){const otFrom=eMin+lateOtShift(info.lateMin);info.otFrom=otFrom;if(o-otFrom>=OT_MIN){info.otMin=o-otFrom;info.otAmt=otAmount(info.otMin,+st.otRate||0)}}}
+    if(half!=='second'){const otFrom=eMin+(nr?lateOtShift(info.lateMin):0);info.otFrom=otFrom;if(o-otFrom>=OT_MIN){info.otMin=o-otFrom;info.otAmt=otAmount(info.otMin,+st.otRate||0)}}}
   else if(d<t)info.noOut=true;else info.working=true;
   info.workMin=workedMin(r,d);return info}
 function statusPills(i){
