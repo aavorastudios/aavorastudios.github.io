@@ -213,7 +213,7 @@ function otUnitsNew(min){if(min<OT_MIN)return 0;if(min<75)return 0.5;if(min<90)r
 const otUnitsFor=(min,nr)=>nr?otUnitsNew(min):otUnits(min);
 const otAmount=(min,rate,nr)=>Math.round(otUnitsFor(min,nr)*rate);
 const EARLY_IN_MIN=20; // came this many minutes early (and did not use it to leave early) → shown in the report for the admin
-const ADMIN_SETS=['holidaywork','earlyin']; // report entries where the admin types the amount
+const ADMIN_SETS=['holidaywork','leavework','earlyin']; // report entries where the admin types the amount
 const earlyCut=min=>min<=EARLY_GRACE?0:Math.ceil((min-EARLY_GRACE)/60)*EARLY_CUT_PER_HOUR;
 const lateCut=min=>min>LATE_GRACE?Math.ceil(min/60)*LATE_CUT_PER_HOUR:0; // 11:21–12:00 = ₹200, 12:01–1:00 = ₹400, …
 const lateOtShift=min=>min>LATE_GRACE?Math.ceil(min/60)*60:0; // a late day: overtime starts this many minutes after shift end
@@ -260,7 +260,7 @@ function startSubs(){
   listen(doc(db,'config','clients'),s=>{if(s.exists()&&Array.isArray(s.data().list))S.clients=s.data().list},'clients');
   if(u.role==='admin'){
     listen(collection(db,'staff'),s=>{S.staff=docs(s).sort((a,b)=>a.name.localeCompare(b.name))},'staff');
-    listen(collection(db,'leaves'),s=>{S.leaves=docs(s)},'leaves');
+    listen(collection(db,'leaves'),s=>{S.leaves=docs(s);ensureLeaveMonths()},'leaves');
     listen(collection(db,'shifts'),s=>{S.shifts=docs(s)},'shifts');
     listen(collection(db,'tasks'),s=>{S.tasks=docs(s)},'tasks');
     listen(collection(db,'items'),s=>{S.items=docs(s);deriveReports()},'items');
@@ -269,7 +269,7 @@ function startSubs(){
   }else{
     const sid=u.sid;
     listen(doc(db,'staff',sid),s=>{S.staff=s.exists()?[Object.assign({id:s.id},s.data())]:[]},'staff');
-    listen(query(collection(db,'leaves'),where('sid','==',sid)),s=>{S.leaves=docs(s)},'leaves');
+    listen(query(collection(db,'leaves'),where('sid','==',sid)),s=>{S.leaves=docs(s);ensureLeaveMonths()},'leaves');
     listen(query(collection(db,'shifts'),where('sid','==',sid)),s=>{S.shifts=docs(s)},'shifts');
     listen(query(collection(db,'tasks'),where('sid','==',sid)),s=>{S.tasks=docs(s)},'tasks');
     listen(query(collection(db,'items'),where('sid','==',sid)),s=>{S.items=docs(s);deriveReports()},'items');
@@ -290,6 +290,10 @@ function ensureMonth(m){
   },e=>{console.error('att',e);done();});
   return monthWait[m];
 }
+// load attendance for months with approved full-day leave (last 13 months), so a worked leave day gives the paid leave back
+function ensureLeaveMonths(){const lim=addDays(today(),-400).slice(0,7);const ms=new Set();
+  for(const l of S.leaves){if(l.status!=='approved'||l.type==='half'||!l.alloc)continue;for(const d in l.alloc){const m=d.slice(0,7);if(m>=lim)ms.add(m)}}
+  ms.forEach(m=>ensureMonth(m))}
 function deriveReports(){
   const m={};
   for(const it of S.items){const k=it.sid+'|'+it.month;
@@ -303,12 +307,12 @@ function leaveYear(st,d){const j=pd(st.joined||'2026-01-01'),x=pd(d);const jm=j.
 function monthsIn(ly,d){const a=pd(ly.start),b=pd(d);return (b.getFullYear()*12+b.getMonth())-(a.getFullYear()*12+a.getMonth())+1}
 function entitlement(st){const n=+st.leaveCount||0;return st.leaveType==='yearly'?n:n*12}
 function earnedBy(st,d){const n=+st.leaveCount||0;if(st.leaveType==='yearly')return n;return n*monthsIn(leaveYear(st,d),d)}
-function paidUsedRange(sid,from,to,exceptId){let u=0;for(const l of S.leaves){if(l.sid!==sid||l.status!=='approved'||l.id===exceptId||!l.alloc)continue;for(const d in l.alloc){if(d>=from&&d<=to)u+=l.alloc[d].paid}}return u}
+function paidUsedRange(sid,from,to,exceptId){let u=0;for(const l of S.leaves){if(l.sid!==sid||l.status!=='approved'||l.id===exceptId||!l.alloc)continue;for(const d in l.alloc){if(d<from||d>to)continue;const r=S.att[l.sid+'|'+d];if(l.type!=='half'&&r&&r.in)continue; /* worked that day: paid leave is given back */ u+=l.alloc[d].paid}}return u}
 function leaveDates(l){const out=[];for(const d of range(l.from,l.to)){if(!isSunday(d)&&!isHoliday(d))out.push(d)}return out}
 const leaveWeight=l=>l.type==='half'?0.5:1;
 function allocate(l){const st=staffById(l.sid);const used={};const alloc={};const w=leaveWeight(l);
   for(const d of leaveDates(l)){const ly=leaveYear(st,d);if(used[ly.start]==null)used[ly.start]=paidUsedRange(l.sid,ly.start,ly.end,l.id);
-    const avail=Math.max(0,earnedBy(st,d)-used[ly.start]);const paid=Math.min(w,avail);used[ly.start]+=paid;alloc[d]={w,paid}}
+    const avail=Math.max(0,earnedBy(st,d)-used[ly.start]);const paid=l.type==='half'?0:Math.min(w,avail); /* paid leave counts only full days */ used[ly.start]+=paid;alloc[d]={w,paid}}
   return alloc}
 function leaveOn(sid,d){return S.leaves.find(l=>l.sid===sid&&l.status==='approved'&&l.alloc&&l.alloc[d])}
 function balance(st,d){const ly=leaveYear(st,d);const used=paidUsedRange(st.id,ly.start,ly.end);const earned=earnedBy(st,d);const m=d.slice(0,7);
@@ -340,7 +344,9 @@ function dayInfo(st,d){
     if(r&&r.in){info.kind='holidaywork';info.workMin=workedMin(r,d);if(!r.out){if(d<t)info.noOut=true;else info.working=true}return info}
     info.kind=sun?'sunday':'holiday';return info}
   const lv=leaveOn(st.id,d);
-  if(lv&&lv.type==='full'){info.kind='leave';info.leave=lv;info.paid=lv.alloc[d].paid;info.weight=1;return info}
+  if(lv&&lv.type==='full'){
+    if(r&&r.in){info.kind='leavework';info.leave=lv;info.offName='Leave day';info.workMin=workedMin(r,d);if(!r.out){if(d<t)info.noOut=true;else info.working=true}return info}
+    info.kind='leave';info.leave=lv;info.paid=lv.alloc[d].paid;info.weight=1;return info}
   const half=lv&&lv.type==='half'?lv.half:null;
   if(lv){info.leave=lv;info.paid=lv.alloc[d].paid;info.weight=0.5;info.half=half}
   const sMin=toMin(st.start),eMin=toMin(st.end),mid=midOf(st);
@@ -361,6 +367,7 @@ function statusPills(i){
     case 'future':return '<span class="muted">–</span>';
     case 'sunday':return '<span class="pill p-mute">Sunday</span>';
     case 'holiday':return '<span class="pill p-info">Holiday</span> <span class="small muted">'+esc(i.offName)+'</span>';
+    case 'leavework':return '<span class="pill p-ok">Present</span> <span class="pill p-info">Worked on leave day</span> <span class="small muted">'+minToHM(i.workMin)+'</span>'+(i.noOut?' <span class="pill p-bad">Checkout missing</span>':'')+(i.working?' <span class="pill p-acc">Working</span>':'');
     case 'holidaywork':return '<span class="pill p-info">Worked on '+(i.offName==='Sunday'?'Sunday':'holiday')+'</span> <span class="small muted">'+minToHM(i.workMin)+'</span>'+(i.noOut?' <span class="pill p-bad">Checkout missing</span>':'')+(i.working?' <span class="pill p-acc">Working</span>':'');
     case 'notyet':return '<span class="pill p-mute">Not checked in yet</span>'+(i.half?' <span class="pill p-violet">Halfday</span>':'');
     case 'absent':return '<span class="pill p-bad">Absent</span>';
@@ -379,16 +386,16 @@ function statusPills(i){
   if(i.rec&&i.rec.edited)p.push('<span class="pill p-mute" title="Edited by '+esc(i.rec.edited)+'">Edited</span>');
   return p.join(' ')}
 function monthSummary(st,month){
-  const c={present:0,late:0,lateCut:0,early:0,half:0,absent:0,holiday:0,leave:0,paidLeave:0,ot:0,hw:0};
+  const c={lw:0,present:0,late:0,lateCut:0,early:0,half:0,absent:0,holiday:0,leave:0,paidLeave:0,ot:0,hw:0};
   for(const d of range(month+'-01',monthEnd(month))){const i=dayInfo(st,d);
     if(i.kind==='present'){c.present++;if(i.late)c.late++;if(i.lateCut)c.lateCut++;if(i.earlyCut)c.early++;if(i.otMin)c.ot+=i.otMin}
-    else if(i.kind==='absent')c.absent++;else if(i.kind==='holiday')c.holiday++;else if(i.kind==='holidaywork')c.hw++;
+    else if(i.kind==='absent')c.absent++;else if(i.kind==='holiday')c.holiday++;else if(i.kind==='holidaywork')c.hw++;else if(i.kind==='leavework'){c.present++;c.lw++}
     else if(i.kind==='leave'&&i.weight===1){c.leave++;c.paidLeave+=i.paid}
     if(i.weight===0.5){c.half++;c.paidLeave+=i.paid}}
   return c}
 
 /* ---------- report items ---------- */
-const TYPE_LABEL={absent:'Absent','absent-half':'Absent (other half)',late:'Late (cut)',latemark:'Latemark',early:'Left early',earlyin:'Came early',overtime:'Overtime','leave-paid':'Paid leave','leave-unpaid':'Unpaid leave','half-paid':'Halfday (paid leave)','half-unpaid':'Halfday (unpaid)',holidaywork:'Worked on holiday',nocheckout:'Checkout missing'};
+const TYPE_LABEL={absent:'Absent','absent-half':'Absent (other half)',late:'Late (cut)',latemark:'Latemark',early:'Left early',earlyin:'Came early',overtime:'Overtime','leave-paid':'Paid leave','leave-unpaid':'Unpaid leave','half-paid':'Halfday (paid leave)','half-unpaid':'Halfday (unpaid)',holidaywork:'Worked on holiday',leavework:'Worked on leave day',nocheckout:'Checkout missing'};
 function itemsForDay(st,d){
   st=dayShift(st,d);const items=[];const i=dayInfo(st,d);
   if(i.working||i.kind==='notyet'||i.kind==='future')return items;
@@ -399,7 +406,8 @@ function itemsForDay(st,d){
   if(i.weight===0.5){const hl=halfLabel(st,i.leave.half);
     if(i.paid<0.5)add('half-unpaid',-(+st.halfdayCut||0),hl+', no paid leave balance',i.leave.reason);else add('half-paid',0,hl,i.leave.reason);
     if(i.missedHalf)add('absent-half',-(+st.halfdayCut||0),'Did not check in for the other half')}
-  if(i.kind==='holidaywork'){const r=i.rec;add('holidaywork',0,i.offName+' · In '+t12(r.in)+' – Out '+(r.out?t12(r.out):'missing')+' · '+minToHM(i.workMin)+' worked','',{tasks:tasksOnDay(st.id,d,r.out)})}
+  if(i.kind==='holidaywork'||i.kind==='leavework'){const r=i.rec;const tk=tasksOnDay(st.id,d,r.out);const tt=tk.reduce((a,x)=>a+x.mins,0);
+    add(i.kind,0,i.offName+' · In '+t12(r.in)+' – Out '+(r.out?t12(r.out):'missing')+' · '+minToHM(i.workMin)+' at work · '+(tk.length?'Task time '+minToHM(tt):'No task added'),'',{tasks:tk})}
   if(i.kind==='present'){const r=i.rec;
     if(i.lateCut)add('late',-i.lateCut,'In '+t12(r.in)+' · '+minToHM(i.lateMin)+' late');else if(i.late)add('latemark',0,'In '+t12(r.in)+' · '+i.lateMin+' min late');
     if(i.earlyMin)add('early',-i.earlyCut,'Out '+t12(r.out)+' · '+minToHM(i.earlyMin)+' before '+t12(fromMin(i.reqEnd))+(i.reqEnd<i.effE?' (came early, so day ends '+t12(fromMin(i.reqEnd))+')':''));
@@ -508,6 +516,7 @@ function liveStatus(st){
   const br=(r.breaks||[]).find(b=>!b.out);
   let p=br?'<span class="pill p-warn">On break since '+t12(br.in)+'</span>':r.out?'<span class="pill p-mute">Checked out '+t12(r.out)+'</span>':'<span class="pill p-ok">Working · In '+t12(r.in)+'</span>';
   if(i.kind==='holidaywork')p+=' <span class="pill p-info">Holiday work</span>';
+  if(i.kind==='leavework')p+=' <span class="pill p-info">Working on leave day</span>';
   if(i.late)p+=' <span class="pill p-warn">Late '+i.lateMin+'m</span>';
   if(i.half)p+=' <span class="pill p-violet">Halfday</span>';
   if(i.shift)p+=' <span class="pill p-violet">Shift '+t12(i.shift.start)+'–'+t12(i.shift.end)+'</span>';
@@ -575,13 +584,13 @@ function aStaffDetail(){
   '<div class="tabs" role="tablist">'+tabs.map(([k,l])=>'<button class="'+(ui.tab===k?'on':'')+'" data-act="tab" data-t="'+k+'">'+l+'</button>').join('')+'</div>'+body}
 function summaryStrip(c,month){
   return '<div class="panel"><h3 style="margin-bottom:10px">'+fmonth(month)+' summary</h3><div class="row" style="gap:8px">'+
-  '<span class="pill p-ok">Present '+c.present+'</span><span class="pill p-warn">Latemark '+c.late+'</span><span class="pill p-warn">Late with cut '+c.lateCut+'</span><span class="pill p-warn">Left early (cut) '+c.early+'</span><span class="pill p-violet">Halfday '+c.half+'</span><span class="pill p-bad">Absent '+c.absent+'</span><span class="pill p-acc">Leave '+c.leave+'</span><span class="pill p-acc">Paid leave used '+c.paidLeave+'</span><span class="pill p-info">Holiday '+c.holiday+'</span><span class="pill p-info">Worked on holiday '+c.hw+'</span><span class="pill p-info">Overtime '+minToHM(c.ot)+'</span></div></div>'}
+  '<span class="pill p-ok">Present '+c.present+'</span><span class="pill p-warn">Latemark '+c.late+'</span><span class="pill p-warn">Late with cut '+c.lateCut+'</span><span class="pill p-warn">Left early (cut) '+c.early+'</span><span class="pill p-violet">Halfday '+c.half+'</span><span class="pill p-bad">Absent '+c.absent+'</span><span class="pill p-acc">Leave '+c.leave+'</span><span class="pill p-acc">Paid leave used '+c.paidLeave+'</span><span class="pill p-info">Holiday '+c.holiday+'</span><span class="pill p-info">Worked on holiday '+c.hw+'</span><span class="pill p-info">Worked on leave day '+c.lw+'</span><span class="pill p-info">Overtime '+minToHM(c.ot)+'</span></div></div>'}
 function monthPicker(){return '<div class="row"><label class="f" style="flex-direction:row;align-items:center;gap:8px">Month<input type="month" id="monthPick" value="'+(ui.month||today().slice(0,7))+'" data-chg="month" style="width:auto"></label></div>'}
 function attTable(s,month,admin){
   const rows=[];
   for(const d of range(month+'-01',monthEnd(month))){const i=dayInfo(s,d);if(i.kind==='future')continue;const r=i.rec||{};
-    const cut=(i.lateCut||0)+(i.earlyCut||0);const tasks=i.kind==='holidaywork'?tasksOnDay(s.id,d,r.out):[];
-    rows.push('<tr class="'+(i.kind==='sunday'||i.kind==='holiday'?'sun':i.kind==='holidaywork'?'hw':'')+'"><td class="mono">'+fdshort(d)+'</td><td>'+DAYS[pd(d).getDay()]+'</td><td class="mono">'+(r.in?t12(r.in):'–')+'</td><td class="mono">'+(r.out?t12(r.out):'–')+'</td><td class="mono">'+(i.breakMin?minToHM(i.breakMin):'–')+'</td><td>'+statusPills(i)+
+    const cut=(i.lateCut||0)+(i.earlyCut||0);const tasks=(i.kind==='holidaywork'||i.kind==='leavework')?tasksOnDay(s.id,d,r.out):[];
+    rows.push('<tr class="'+(i.kind==='sunday'||i.kind==='holiday'?'sun':(i.kind==='holidaywork'||i.kind==='leavework')?'hw':'')+'"><td class="mono">'+fdshort(d)+'</td><td>'+DAYS[pd(d).getDay()]+'</td><td class="mono">'+(r.in?t12(r.in):'–')+'</td><td class="mono">'+(r.out?t12(r.out):'–')+'</td><td class="mono">'+(i.breakMin?minToHM(i.breakMin):'–')+'</td><td>'+statusPills(i)+
     (tasks.length?'<ul class="tasklist">'+tasks.map(k=>'<li>'+esc(k.title)+' · '+minToHM(k.mins)+' · '+k.progress+'%</li>').join('')+'</ul>':'')+'</td><td class="num">'+(cut?'<span class="minus">−'+rs(cut)+'</span>':'–')+'</td><td class="num">'+(i.otAmt?'<span class="plus">+'+rs(i.otAmt)+'</span>':'–')+'</td><td class="small">'+esc(r.otReason||'')+'</td>'+(admin?'<td><button class="btn sm" data-act="attEdit" data-id="'+s.id+'" data-d="'+d+'">Edit</button></td>':'')+'</tr>')}
   rows.reverse();
   if(!monthWait[month])return loadingBox;
@@ -754,7 +763,7 @@ function leaveFormModal(){const t=today();const s=me();
   '<label class="f">Leave type<select id="lv-type" name="kind" data-chg="leaveType"><option value="full">Full day leave</option><option value="half">Halfday leave</option></select></label>'+
   '<label class="f" id="lvHalfWrap" hidden>Which half<select id="lv-half" name="half"><option value="first">'+esc(halfLabel(s,'first'))+'</option><option value="second">'+esc(halfLabel(s,'second'))+'</option></select></label>'+
   '<div class="grid g2"><label class="f" id="lvFromLbl">From<input id="lv-from" name="from" type="date" required value="'+t+'"></label><label class="f" id="lvToWrap">To<input id="lv-to" name="to" type="date" required value="'+t+'"></label></div>'+
-  '<label class="f">Reason<textarea id="lv-reason" name="reason" required></textarea></label><p class="small muted" style="margin:0">Sundays and holidays are not counted as leave.</p><button class="btn primary" type="submit">Send request</button></form>';render()}
+  '<label class="f">Reason<textarea id="lv-reason" name="reason" required></textarea></label><p class="small muted" style="margin:0">Sundays and holidays are not counted as leave. Paid leave covers full days only; a halfday leave is unpaid.</p><button class="btn primary" type="submit">Send request</button></form>';render()}
 function syncLeaveForm(){const el=document.getElementById('lv-type');if(!el)return;const full=el.value==='full';const w=document.getElementById('lvToWrap');w.hidden=!full;w.querySelector('input').required=full;document.getElementById('lvHalfWrap').hidden=full;document.getElementById('lvFromLbl').firstChild.textContent=full?'From':'Date'}
 function syncClientSel(){const el=document.getElementById('tk-client');if(!el)return;document.getElementById('newClientWrap').hidden=el.value!=='__new'}
 
@@ -784,7 +793,7 @@ function aSalary(){
   return head('Salary calculation','Only data from reports sent by staff appears here. Read each reason, then approve or reject the cut or addition.')+
   '<div class="row"><label class="f" style="flex-direction:row;align-items:center;gap:8px">Staff<select id="salStaff" data-chg="salStaff" style="width:auto">'+S.staff.map(x=>'<option value="'+x.id+'" '+(x.id===sid?'selected':'')+'>'+esc(x.name)+(x.active===false?' (inactive)':'')+'</option>').join('')+'</select></label>'+monthPicker()+'</div>'+
   '<div class="grid g2" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr))"><section class="panel net"><h3 style="margin-bottom:6px">'+esc(s.name)+' · '+fmonth(month)+'</h3>'+
-  '<div><span>Base salary</span><span class="money">'+rs(c.base)+'</span></div><div><span>Approved cuts</span><span class="money minus">−'+rs(c.cut)+'</span></div><div><span>Approved overtime</span><span class="money plus">+'+rs(c.add)+'</span></div><div><span>Extra pay (holiday work, came early)</span><span class="money plus">+'+rs(c.hw)+'</span></div>'+
+  '<div><span>Base salary</span><span class="money">'+rs(c.base)+'</span></div><div><span>Approved cuts</span><span class="money minus">−'+rs(c.cut)+'</span></div><div><span>Approved overtime</span><span class="money plus">+'+rs(c.add)+'</span></div><div><span>Extra pay (holiday / leave day work, came early)</span><span class="money plus">+'+rs(c.hw)+'</span></div>'+
   '<div class="tot"><span>Final salary</span><span class="money">'+rs(c.net)+'</span></div>'+
   (c.pending?'<div class="note warn">'+c.pending+' entries still need a decision: '+rs(c.pendCut)+' in cuts, '+rs(c.pendAdd)+' in additions'+(c.items.some(i=>ADMIN_SETS.includes(i.type)&&i.decision==='pending')?', plus holiday work / early arrival':'')+'.</div>':'')+
   (miss.length?'<div class="note warn">'+miss.length+' entr'+(miss.length===1?'y':'ies')+' for this month '+(miss.length===1?'is':'are')+' not in a report yet: '+miss.slice(0,6).map(m=>fdshort(m.date)+' '+TYPE_LABEL[m.type]).join(', ')+(miss.length>6?'…':'')+'.</div>':'')+'</section>'+
@@ -798,7 +807,8 @@ function sHome(){
   const onBreak=(r.breaks||[]).find(b=>!b.out);const nm=toMin(nowHM());
   let state,btns='',note='';const off=i.kind==='sunday'||i.kind==='holiday';
   if(!monthWait[t.slice(0,7)])state='Loading…';
-  else if(i.kind==='leave'&&i.weight===1){state='You are on approved leave today.'}
+  else if(i.kind==='leave'&&i.weight===1){state='You are on approved leave today.';btns='<button class="btn" data-act="checkIn">Check In anyway</button>';
+    note='<div class="note">If you work today, check in and add your tasks. The day will count as present, your paid leave will be given back, and the admin will decide any extra pay from your hours.</div>'}
   else if(!r.in){state=off?'Today is '+esc(i.offName)+' (off).':'Not checked in yet.';btns='<button class="btn primary" data-act="checkIn">Check In</button>';
     if(off)note='<div class="note">If you are working today, check in. It will be recorded as holiday work and the admin will decide the extra pay.</div>';
     else{if(i.half==='first')note='<div class="note">Your first-half leave is approved. Your shift today starts at '+t12(fromMin(i.effS))+'.</div>';
@@ -816,17 +826,17 @@ function sHome(){
   return head('Hello, '+esc(s.name.split(' ')[0]),fdate(t)+', '+DAYS[pd(t).getDay()]+' · '+(s.shiftChange?'Today\'s shift (changed) ':'Shift ')+t12(s.start)+' – '+t12(s.end))+
   (!ui.user.pwChanged?'<div class="note warn">You are still using the starting password. Please change it from Profile.</div>':'')+
   '<section class="panel punchbox"><div class="stack" style="gap:6px"><div class="row" style="gap:12px"><span class="clock" id="liveClock">'+t12(nowHM())+'</span><span class="muted">'+state+'</span></div>'+
-  '<div class="row" style="gap:6px">'+(i.kind==='present'||i.kind==='holidaywork'?statusPills(i):'')+'</div>'+
+  '<div class="row" style="gap:6px">'+(i.kind==='present'||i.kind==='holidaywork'||i.kind==='leavework'?statusPills(i):'')+'</div>'+
   (tl.length?'<div class="tl-row">'+tl.map(x=>'<span><b>'+x[0]+'</b> '+(x[0]==='Break'?x[1].split('–').map(t12).join(' – '):t12(x[1]))+'</span>').join('')+'</div>':'')+'</div>'+
   (btns?'<div class="row">'+btns+'</div>':'')+'</section>'+note+
   '<div class="grid g2">'+(s.perms&&s.perms.tasks?'<section class="panel stack"><div class="spread"><h3>Open tasks</h3><button class="btn sm" data-act="nav" data-v="tasks">See all</button></div>'+taskSummary+(my.length?my.map(k=>'<div><div class="spread"><b>'+esc(k.title)+'</b><span class="pill '+TS[k.status][1]+'">'+TS[k.status][0]+'</span></div><div class="row small muted" style="gap:8px"><div class="bar" style="flex:1"><i style="width:'+k.progress+'%"></i></div>'+k.progress+'%</div></div>').join(''):'<p class="muted" style="margin:0">No open tasks. Add today\'s work.</p>')+'</section>':'')+
   '<section class="panel stack"><h3>Paid leave</h3><div class="row" style="gap:24px"><div><span class="clock">'+b.available+'</span><div class="small muted">Available now</div></div><div><span class="clock">'+b.used+'<span class="muted" style="font-size:16px"> / '+b.total+'</span></span><div class="small muted">Used this leave year</div></div></div><span class="small muted">Leave year '+fdshort(b.ly.start)+' – '+fdate(b.ly.end)+'</span></section></div>'}
 function checkoutModal(){
-  const s=dayShift(me(),today());const t=nowHM();const i=dayInfo(s,today());const o=toMin(t),e=toMin(s.end);const holiday=i.kind==='holidaywork';
+  const s=dayShift(me(),today());const t=nowHM();const i=dayInfo(s,today());const o=toMin(t),e=toMin(s.end);const holiday=i.kind==='holidaywork'||i.kind==='leavework';
   const otFrom=e+(i.kind==='present'?lateOtShift(i.lateMin||0):0);
   const otMin=!holiday&&i.half!=='second'?o-otFrom:0;const ot=otMin>=OT_MIN;const reqEnd=i.reqEnd!=null?i.reqEnd:i.effE;const early=!holiday&&o<reqEnd;const em=early?reqEnd-o:0;
   ui.modal=()=>'<form class="stack" data-form="checkout"><div class="spread"><h2>Check Out · '+t12(t)+'</h2><button type="button" class="btn sm" data-act="close">Close</button></div>'+
-  (holiday?'<p class="muted" style="margin:0">Today is '+esc(i.offName)+'. Your time will be recorded as holiday work. You can add a reason when you send the attendance report.</p>':'')+
+  (holiday?'<p class="muted" style="margin:0">'+(i.kind==='leavework'?'Today is your approved leave day. Your time will be recorded as work on a leave day and your paid leave is given back.':'Today is '+esc(i.offName)+'. Your time will be recorded as holiday work.')+' You can add a reason when you send the attendance report.</p>':'')+
   (!holiday&&otFrom>e&&o>e&&!ot?'<div class="note">You came in late today, so time until '+t12(fromMin(otFrom))+' is not counted as overtime.</div>':'')+
   (ot?'<div class="note">Overtime today: <b>'+minToHM(otMin)+'</b> after '+t12(fromMin(otFrom))+(otFrom>e?' (you came in late, so overtime starts later today)':'')+' (paid as '+otUnitsNew(otMin)+' hr, about '+rs(otAmount(otMin,+s.otRate||0,true))+' after admin approval). Write the reason now. It will appear in your report automatically.</div><label class="f">Why did you work overtime?<textarea id="co-ot" name="ot" required placeholder="e.g. Client asked for an urgent revision"></textarea></label>':'')+
   (early?'<div class="note warn">Your day ends at '+t12(fromMin(reqEnd))+(reqEnd<i.effE?' (you came in early)':'')+'. You are leaving '+minToHM(em)+' early. '+(earlyCut(em)?'A cut of '+rs(earlyCut(em))+' may apply after admin approval.':'No cut for up to 45 minutes.')+' Apply for a halfday leave instead if you are taking half the day off.</div>':'')+
