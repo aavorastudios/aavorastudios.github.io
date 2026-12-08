@@ -730,15 +730,17 @@ function aShifts(){return head('Shift Changes','A different shift for a day (for
 function shiftFormModal(){
   const admin=ui.user.role==='admin';const t=today();const s0=admin?activeStaff()[0]:me();if(!s0){toast('Add staff first');return}
   ui.modal=()=>'<form class="stack" data-form="shift"><div class="spread"><h2>'+(admin?'Set a shift change':'Request a shift change')+'</h2><button type="button" class="btn sm" data-act="close">Close</button></div>'+
-  '<p class="muted" style="margin:0">The shift is always the same length as the usual shift ('+minToHM(shiftLen(s0))+'). Pick when it starts; the end time is set automatically.</p>'+
+  '<p class="muted" style="margin:0">Pick the start time. The end time fills in automatically for a '+minToHM(shiftLen(s0))+' shift (the usual length), and you can change it if needed.</p>'+
   '<div class="grid g2">'+(admin?'<label class="f">Staff<select id="sh-staff" name="sid" data-chg="shStaff">'+activeStaff().map(s=>'<option value="'+s.id+'">'+esc(s.name)+' · usual '+t12(s.start)+'–'+t12(s.end)+'</option>').join('')+'</select></label><span></span>':'')+
   '<label class="f">From<input id="sh-from" name="from" type="date" required value="'+t+'"'+(admin?'':' min="'+t+'"')+'></label><label class="f">To<input id="sh-to" name="to" type="date" required value="'+t+'"'+(admin?'':' min="'+t+'"')+'></label>'+
-  '<label class="f">New start time<input id="sh-start" name="start" type="time" required value="10:00"></label><div class="f" style="font-weight:600;font-size:12.5px;color:var(--muted)">Ends at<div id="sh-end" style="font-size:16px;color:var(--ink);padding:8px 0">'+t12(fromMin(Math.min(1439,600+shiftLen(s0))))+'</div></div></div>'+
+  '<label class="f">New start time<input id="sh-start" name="start" type="time" required value="10:00"></label><label class="f">New end time<input id="sh-end" name="end" type="time" required value="'+fromMin(Math.min(1439,600+shiftLen(s0)))+'"></label></div>'+
+  '<p class="small muted" id="sh-len" style="margin:0"></p>'+
   '<label class="f">Reason<textarea id="sh-reason" name="reason" required placeholder="e.g. Client shoot in the evening"></textarea></label>'+
   '<button class="btn primary" type="submit">'+(admin?'Save shift change':'Send request')+'</button></form>';render();syncShiftEnd()}
-function syncShiftEnd(){const el=document.getElementById('sh-start'),out=document.getElementById('sh-end');if(!el||!out)return;
-  const sel=document.getElementById('sh-staff');const st=sel?staffById(sel.value):me();if(!st||!el.value)return;const e=toMin(el.value)+shiftLen(st);
-  out.textContent=e>1439?'Too late – the shift must end by midnight':t12(fromMin(e))}
+function syncShiftEnd(fromStart){const el=document.getElementById('sh-start'),out=document.getElementById('sh-end'),len=document.getElementById('sh-len');if(!el||!out)return;
+  const sel=document.getElementById('sh-staff');const st=sel?staffById(sel.value):me();if(!st||!el.value)return;
+  if(fromStart){const e=toMin(el.value)+shiftLen(st);if(e<=1439)out.value=fromMin(e)}
+  if(len){const d=out.value?toMin(out.value)-toMin(el.value):0;len.textContent=d>0?'Shift length: '+minToHM(d)+(d!==shiftLen(st)?' (usual is '+minToHM(shiftLen(st))+')':''):'End time must be after the start time'}}
 function aLeaves(){return head('Leave Requests','Approving deducts from the paid leave balance automatically. Days beyond the balance count as unpaid.')+leaveTable(S.leaves,true)}
 function sLeave(){
   const s=me();const b=balance(s,today());
@@ -972,9 +974,9 @@ document.addEventListener('change',e=>{
   else if(c==='salStaff')ui.salaryStaff=el.value;
   else if(c==='clientSel'){syncClientSel();return}
   else if(c==='leaveType'){syncLeaveForm();return}
-  else if(c==='shStaff'){syncShiftEnd();return}
+  else if(c==='shStaff'){syncShiftEnd(true);return}
   render()});
-document.addEventListener('input',e=>{const el=e.target;if(el.id==='sh-start'){syncShiftEnd();return}if(el.dataset&&el.dataset.k!=null&&ui.report){ui.report.items[+el.dataset.k].reason=el.value}});
+document.addEventListener('input',e=>{const el=e.target;if(el.id==='sh-start'){syncShiftEnd(true);return}if(el.id==='sh-end'){syncShiftEnd(false);return}if(el.dataset&&el.dataset.k!=null&&ui.report){ui.report.items[+el.dataset.k].reason=el.value}});
 document.addEventListener('submit',async e=>{
   const f=e.target;const k=f.dataset.form;if(!k)return;e.preventDefault();const v=Object.fromEntries(new FormData(f).entries());
   if(k==='login'){doLogin(v.u,v.p);return}
@@ -1039,7 +1041,7 @@ document.addEventListener('submit',async e=>{
   if(k==='shift'){const admin=ui.user.role==='admin';const sid=admin?v.sid:ui.user.sid;const st=staffById(sid);if(!st){toast('Choose a staff member');return}
     if(v.to<v.from){toast('"To" date must be on or after "From" date');return}
     if(!admin&&v.from<today()){toast('A shift change must be requested in advance');return}
-    const end=toMin(v.start)+shiftLen(st);if(end>1439){toast('The shift must end by midnight. Pick an earlier start time.');return}
+    if(!v.end||v.end<=v.start){toast('End time must be after the start time (the shift must end by midnight)');return}const end=toMin(v.end);
     const x={sid,from:v.from,to:v.to,start:v.start,end:fromMin(end),reason:v.reason.trim(),status:admin?'approved':'pending',applied:today(),createdMs:Date.now()};if(admin){x.by=meName();x.decidedAt=stamp()}
     const ok=await run(async()=>{await addDoc(collection(db,'shifts'),x);log(sid,(admin?'Shift set by '+meName():'Requested shift change')+': '+t12(x.start)+'–'+t12(x.end)+' on '+fdshort(x.from)+(x.to!==x.from?' – '+fdshort(x.to):''));return true},admin?'Shift change saved':'Shift change request sent');
     if(ok){ui.modal=null;render()}return}
