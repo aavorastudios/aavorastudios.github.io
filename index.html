@@ -307,13 +307,16 @@ function leaveYear(st,d){const j=pd(st.joined||'2026-01-01'),x=pd(d);const jm=j.
 function monthsIn(ly,d){const a=pd(ly.start),b=pd(d);return (b.getFullYear()*12+b.getMonth())-(a.getFullYear()*12+a.getMonth())+1}
 function entitlement(st){const n=+st.leaveCount||0;return st.leaveType==='yearly'?n:n*12}
 function earnedBy(st,d){const n=+st.leaveCount||0;if(st.leaveType==='yearly')return n;return n*monthsIn(leaveYear(st,d),d)}
-function paidUsedRange(sid,from,to,exceptId){let u=0;for(const l of S.leaves){if(l.sid!==sid||l.status!=='approved'||l.id===exceptId||!l.alloc)continue;for(const d in l.alloc){if(d<from||d>to)continue;const r=S.att[l.sid+'|'+d];if(l.type!=='half'&&r&&r.in)continue; /* worked that day: paid leave is given back */ u+=l.alloc[d].paid}}return u}
+function paidUsedRange(sid,from,to,exceptId){let u=0;for(const l of S.leaves){if(l.sid!==sid||l.status!=='approved'||l.id===exceptId||!l.alloc)continue;for(const d in l.alloc){if(d<from||d>to)continue;const r=S.att[l.sid+'|'+d];if(l.type!=='half'&&r&&r.in)continue; /* worked that day: paid leave is given back */ u+=allocPaid(l,d)}}return u}
 function leaveDates(l){const out=[];for(const d of range(l.from,l.to)){if(!isSunday(d)&&!isHoliday(d))out.push(d)}return out}
 const leaveWeight=l=>l.type==='half'?0.5:1;
 function allocate(l){const st=staffById(l.sid);const used={};const alloc={};const w=leaveWeight(l);
   for(const d of leaveDates(l)){const ly=leaveYear(st,d);if(used[ly.start]==null)used[ly.start]=paidUsedRange(l.sid,ly.start,ly.end,l.id);
     const avail=Math.max(0,earnedBy(st,d)-used[ly.start]);const paid=l.type==='half'?0:Math.min(w,avail); /* paid leave counts only full days */ used[ly.start]+=paid;alloc[d]={w,paid}}
   return alloc}
+// From 1 Dec 2026 a halfday leave is never paid, even if it was approved as paid before this rule (stored data is not changed)
+const HALF_UNPAID_FROM='2026-12-01';
+const allocPaid=(l,d)=>(l.type==='half'&&d>=HALF_UNPAID_FROM)?0:((l.alloc&&l.alloc[d]&&l.alloc[d].paid)||0);
 function leaveOn(sid,d){return S.leaves.find(l=>l.sid===sid&&l.status==='approved'&&l.alloc&&l.alloc[d])}
 function balance(st,d){const ly=leaveYear(st,d);const used=paidUsedRange(st.id,ly.start,ly.end);const earned=earnedBy(st,d);const m=d.slice(0,7);
   return{ly,used,earned,available:Math.max(0,earned-used),total:entitlement(st),usedMonth:paidUsedRange(st.id,m+'-01',monthEnd(m))}}
@@ -346,9 +349,9 @@ function dayInfo(st,d){
   const lv=leaveOn(st.id,d);
   if(lv&&lv.type==='full'){
     if(r&&r.in){info.kind='leavework';info.leave=lv;info.offName='Leave day';info.workMin=workedMin(r,d);if(!r.out){if(d<t)info.noOut=true;else info.working=true}return info}
-    info.kind='leave';info.leave=lv;info.paid=lv.alloc[d].paid;info.weight=1;return info}
+    info.kind='leave';info.leave=lv;info.paid=allocPaid(lv,d);info.weight=1;return info}
   const half=lv&&lv.type==='half'?lv.half:null;
-  if(lv){info.leave=lv;info.paid=lv.alloc[d].paid;info.weight=0.5;info.half=half}
+  if(lv){info.leave=lv;info.paid=allocPaid(lv,d);info.weight=0.5;info.half=half}
   const sMin=toMin(st.start),eMin=toMin(st.end),mid=midOf(st);
   const effS=half==='first'?mid:sMin,effE=half==='second'?mid:eMin;info.effS=effS;info.effE=effE;
   if(!r||!r.in){if(d===t){info.kind='notyet';return info}if(lv){info.kind='leave';info.missedHalf=true;return info}info.kind='absent';return info}
@@ -419,8 +422,10 @@ function reportedDates(sid){const s=new Set();for(const it of S.items)if(it.sid=
 function buildItems(st,from,to){const done=reportedDates(st.id);const out=[];for(const d of range(from,to)){if(done.has(d))continue;out.push(...itemsForDay(st,d))}return out}
 const needsDecision=it=>it.amt!==0||ADMIN_SETS.includes(it.type);
 function estimate(st,it){const x=itemsForDay(st,it.date).find(y=>y.type===it.type);return x?x.amt:(it.est||0)}
+// a halfday reported as paid before the 1 Dec rule is shown as an unpaid halfday that needs a decision
+const normItem=it=>(it.type==='half-paid'&&it.date>=HALF_UNPAID_FROM)?Object.assign({},it,{type:'half-unpaid',decision:it.decision==='info'?'pending':it.decision}):it;
 function salaryFor(st,month){
-  const items=S.items.filter(it=>it.sid===st.id&&it.month===month).map(it=>Object.assign({},it,{amt:it.decision==='approved'?(it.amt||0):estimate(st,it)})).sort((a,b)=>a.date<b.date?-1:1);
+  const items=S.items.filter(it=>it.sid===st.id&&it.month===month).map(normItem).map(it=>Object.assign({},it,{amt:it.decision==='approved'?(it.amt||0):estimate(st,it)})).sort((a,b)=>a.date<b.date?-1:1);
   let cut=0,add=0,hw=0,pendCut=0,pendAdd=0,pending=0;
   for(const it of items){if(it.decision==='approved'){if(it.amt<0)cut+=-it.amt;else if(ADMIN_SETS.includes(it.type))hw+=it.amt;else add+=it.amt}
     if(it.decision==='pending'){pending++;if(it.amt<0)pendCut+=-it.amt;else pendAdd+=it.amt}}
@@ -723,7 +728,7 @@ function leaveTable(list,admin){
   list=list.slice().sort((a,b)=>(a.status==='pending'?0:1)-(b.status==='pending'?0:1)||(a.from<b.from?1:-1));
   return '<div class="tbl-wrap"><table><thead><tr>'+(admin?'<th>Staff</th>':'')+'<th>Dates</th><th>Type</th><th>Reason</th><th>Status</th>'+(admin?'<th></th>':'')+'</tr></thead><tbody>'+
   list.map(l=>{const s=staffById(l.sid)||{start:'11:00',end:'19:00'};const days=leaveDates(l).length*leaveWeight(l);
-    const paid=l.alloc?Object.values(l.alloc).reduce((a,x)=>a+x.paid,0):null;
+    const paid=l.alloc?Object.keys(l.alloc).reduce((a,d)=>a+allocPaid(l,d),0):null;
     const st=l.status==='pending'?'<span class="pill p-warn">Waiting for approval</span>':l.status==='approved'?'<span class="pill p-ok">Approved</span><div class="small muted">'+paid+' paid · '+(days-paid)+' unpaid</div>':'<span class="pill p-bad">Not approved</span>';
     return '<tr>'+(admin?'<td><b>'+esc(s.name||'?')+'</b></td>':'')+'<td class="mono">'+fdshort(l.from)+(l.to!==l.from?' – '+fdshort(l.to):'')+'<div class="small muted">'+days+' day'+(days===1?'':'s')+'</div></td><td>'+(l.type==='half'?'Halfday<div class="small muted">'+esc(halfLabel(s,l.half))+'</div>':'Full day')+'</td><td>'+esc(l.reason)+'</td><td>'+st+(l.by?'<div class="small muted">by '+esc(l.by)+'</div>':'')+'</td>'+
     (admin?'<td>'+(l.status==='pending'?'<div class="row" style="gap:6px;flex-wrap:nowrap"><button class="btn sm ok" data-act="lApprove" data-id="'+l.id+'">Approve</button><button class="btn sm bad" data-act="lReject" data-id="'+l.id+'">Not approve</button></div>':'')+'</td>':'')+'</tr>'}).join('')+'</tbody></table></div>'}
@@ -955,8 +960,8 @@ document.addEventListener('click',async e=>{
       await run(()=>updateDoc(doc(db,'leaves',id),upd),ok?'Leave approved':'Leave not approved');log(l.sid,'Leave '+(ok?'approved':'not approved')+' ('+fdshort(l.from)+') by '+meName());return}
     case 'leaveForm':leaveFormModal();return;
     case 'hDel':await run(()=>deleteDoc(doc(db,'holidays',el.dataset.d)),'Holiday removed');return;
-    case 'decide':{const it=S.items.find(x=>x.id===el.dataset.i);const st=staffById(it.sid);
-      const nd=it.decision===el.dataset.d?'pending':el.dataset.d;const upd={decision:nd,by:meName()};
+    case 'decide':{const raw=S.items.find(x=>x.id===el.dataset.i);const it=normItem(raw);const st=staffById(it.sid);
+      const nd=it.decision===el.dataset.d?'pending':el.dataset.d;const upd={decision:nd,by:meName()};if(raw.type!==it.type)upd.type=it.type;
       if(ADMIN_SETS.includes(it.type))upd.amt=0;else upd.amt=nd==='approved'?estimate(st,it):0;
       await run(()=>updateDoc(doc(db,'items',it.id),upd));return}
     case 'hwAdd':{const inp=document.getElementById('hw-'+el.dataset.i);const v=Math.round(+(inp&&inp.value));if(!(v>0)){toast('Enter the amount to add');return}
