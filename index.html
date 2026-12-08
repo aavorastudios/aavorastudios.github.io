@@ -210,7 +210,8 @@ const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
 function otUnits(min){if(min<OT_MIN)return 0;const h=Math.floor(min/60),r=min%60;if(h===0)return 0.5;if(r<30)return h;if(r<45)return h+0.5;return h+1}
 const otAmount=(min,rate)=>Math.round(otUnits(min)*rate);
 const earlyCut=min=>min<=EARLY_GRACE?0:Math.ceil((min-EARLY_GRACE)/60)*EARLY_CUT_PER_HOUR;
-const lateCut=min=>min>=60?Math.floor(min/60)*LATE_CUT_PER_HOUR:0;
+const lateCut=min=>min>LATE_GRACE?Math.ceil(min/60)*LATE_CUT_PER_HOUR:0; // 11:21–12:00 = ₹200, 12:01–1:00 = ₹400, …
+const lateOtShift=min=>min>LATE_GRACE?Math.ceil(min/60)*60:0; // a late day: overtime starts this many minutes after shift end
 const midOf=st=>Math.round((toMin(st.start)+toMin(st.end))/2);
 const halfLabel=(st,h)=>h==='first'?'First half ('+t12(st.start)+' – '+t12(fromMin(midOf(st)))+')':'Second half ('+t12(fromMin(midOf(st)))+' – '+t12(st.end)+')';
 
@@ -330,9 +331,9 @@ function dayInfo(st,d){
   const sMin=toMin(st.start),eMin=toMin(st.end),mid=midOf(st);
   const effS=half==='first'?mid:sMin,effE=half==='second'?mid:eMin;info.effS=effS;info.effE=effE;
   if(!r||!r.in){if(d===t){info.kind='notyet';return info}if(lv){info.kind='leave';info.missedHalf=true;return info}info.kind='absent';return info}
-  info.kind='present';info.lateMin=Math.max(0,toMin(r.in)-effS);info.late=info.lateMin>=LATE_GRACE;info.lateCut=lateCut(info.lateMin);
+  info.kind='present';info.lateMin=Math.max(0,toMin(r.in)-effS);info.late=info.lateMin>LATE_GRACE;info.lateCut=lateCut(info.lateMin);
   if(r.out){const o=toMin(r.out);if(o<effE){info.earlyMin=effE-o;info.earlyCut=earlyCut(info.earlyMin)}
-    if(half!=='second'&&o-eMin>=OT_MIN){info.otMin=o-eMin;info.otAmt=otAmount(info.otMin,+st.otRate||0)}}
+    if(half!=='second'){const otFrom=eMin+lateOtShift(info.lateMin);info.otFrom=otFrom;if(o-otFrom>=OT_MIN){info.otMin=o-otFrom;info.otAmt=otAmount(info.otMin,+st.otRate||0)}}}
   else if(d<t)info.noOut=true;else info.working=true;
   info.workMin=workedMin(r,d);return info}
 function statusPills(i){
@@ -381,7 +382,7 @@ function itemsForDay(st,d){
   if(i.kind==='present'){const r=i.rec;
     if(i.lateCut)add('late',-i.lateCut,'In '+t12(r.in)+' · '+minToHM(i.lateMin)+' late');else if(i.late)add('latemark',0,'In '+t12(r.in)+' · '+i.lateMin+' min late');
     if(i.earlyMin)add('early',-i.earlyCut,'Out '+t12(r.out)+' · '+minToHM(i.earlyMin)+' before '+t12(fromMin(i.effE)));
-    if(i.otMin)add('overtime',i.otAmt,'Out '+t12(r.out)+' · '+minToHM(i.otMin)+' extra · paid as '+otUnits(i.otMin)+' hr',r.otReason);
+    if(i.otMin)add('overtime',i.otAmt,'Out '+t12(r.out)+' · '+minToHM(i.otMin)+' after '+t12(fromMin(i.otFrom))+(i.otFrom>toMin(st.end)?' (late day)':'')+' · paid as '+otUnits(i.otMin)+' hr',r.otReason);
     if(i.noOut)add('nocheckout',0,'In '+t12(r.in)+', no checkout')}
   return items}
 function reportedDates(sid){const s=new Set();for(const it of S.items)if(it.sid===sid)s.add(it.date);return s}
@@ -587,12 +588,14 @@ function attView(admin){
 /* ---------- tasks ---------- */
 const TS={new:['Not started','p-mute'],started:['In progress','p-acc'],paused:['Paused','p-warn'],done:['Complete','p-ok']};
 const TASK_GROUPS=[['started','In progress'],['paused','Paused'],['new','Not started yet'],['done','Complete']];
+function taskAddedAt(k){ // when the task was added, for ordering
+  if(k.createdMs)return k.createdMs;
+  const c=(k.hist||[]).find(e=>e.a==='create'&&e.d&&e.t);if(c)return pd(c.d).getTime()+toMin(c.t)*60000;
+  return k.created?pd(k.created).getTime()+86399000:0}
 function taskList(list,admin){
   if(!list.length)return '<div class="empty">No tasks yet.</div>';
-  const sk=k=>k.past?k.month+'-00':k.due;
-  const sorted=list.slice().sort((a,b)=>(!!a.past-!!b.past)||(sk(a)<sk(b)?-1:sk(a)>sk(b)?1:0));
+  const sorted=list.slice().sort((a,b)=>taskAddedAt(b)-taskAddedAt(a)); // newest added first
   return TASK_GROUPS.map(([st,label])=>{const g=sorted.filter(k=>k.status===st);if(!g.length)return '';
-    if(st==='done')g.reverse();
     const cards='<div class="cards">'+g.map(k=>taskCard(k,admin)).join('')+'</div>';
     const title='<h3 style="margin:4px 0 0">'+label+' <span class="muted" style="font-weight:600">('+g.length+')</span></h3>';
     return st==='done'?'<details class="stack"><summary style="cursor:pointer">'+title+'</summary><div style="margin-top:10px">'+cards+'</div></details>':'<section class="stack" style="gap:10px">'+title+cards+'</section>'}).join('')}
@@ -738,7 +741,7 @@ function aSalary(){
   '<div class="tot"><span>Final salary</span><span class="money">'+rs(c.net)+'</span></div>'+
   (c.pending?'<div class="note warn">'+c.pending+' entries still need a decision: '+rs(c.pendCut)+' in cuts, '+rs(c.pendAdd)+' in additions'+(c.items.some(i=>i.type==='holidaywork'&&i.decision==='pending')?', plus holiday work':'')+'.</div>':'')+
   (miss.length?'<div class="note warn">'+miss.length+' entr'+(miss.length===1?'y':'ies')+' for this month '+(miss.length===1?'is':'are')+' not in a report yet: '+miss.slice(0,6).map(m=>fdshort(m.date)+' '+TYPE_LABEL[m.type]).join(', ')+(miss.length>6?'…':'')+'.</div>':'')+'</section>'+
-  '<section class="panel stack"><h3>Rules used</h3><div class="small kv"><span class="muted">Absent</span><span class="money">'+rs(s.absentCut)+'</span><span class="muted">Halfday (unpaid)</span><span class="money">'+rs(s.halfdayCut)+'</span><span class="muted">Late</span><span>20 min = latemark; each full hour = '+rs(LATE_CUT_PER_HOUR)+'</span><span class="muted">Left early</span><span>Up to 45 min free; then '+rs(EARLY_CUT_PER_HOUR)+' per hour</span><span class="muted">Overtime</span><span>'+rs(s.otRate)+'/hr from 30 min; 30–44 min of an hour = ½, 45+ = full</span></div></section></div>'+
+  '<section class="panel stack"><h3>Rules used</h3><div class="small kv"><span class="muted">Absent</span><span class="money">'+rs(s.absentCut)+'</span><span class="muted">Halfday (unpaid)</span><span class="money">'+rs(s.halfdayCut)+'</span><span class="muted">Late</span><span>From 21 min late: '+rs(LATE_CUT_PER_HOUR)+' for each hour or part of an hour (11:21–12:00 = '+rs(LATE_CUT_PER_HOUR)+', 12:01–1:00 = '+rs(LATE_CUT_PER_HOUR*2)+')</span><span class="muted">Left early</span><span>Up to 45 min free; then '+rs(EARLY_CUT_PER_HOUR)+' per hour</span><span class="muted">Overtime</span><span>'+rs(s.otRate)+'/hr from 30 min; 30–44 min of an hour = ½, 45+ = full. On a late day, overtime starts one hour later for each late hour (e.g. late till 12:00 → overtime after 8:00 PM)</span></div></section></div>'+
   summaryStrip(sum,month)+
   (rows.length?'<div class="tbl-wrap"><table><thead><tr><th>Date</th><th>What happened</th><th>Staff reason</th><th class="num">Amount</th><th>Decision</th></tr></thead><tbody>'+rows.join('')+'</tbody></table></div>':'<div class="empty">'+esc(s.name)+' has not sent a report for '+fmonth(month)+' yet.</div>')}
 
@@ -752,7 +755,7 @@ function sHome(){
   else if(!r.in){state=off?'Today is '+esc(i.offName)+' (off).':'Not checked in yet.';btns='<button class="btn primary" data-act="checkIn">Check In</button>';
     if(off)note='<div class="note">If you are working today, check in. It will be recorded as holiday work and the admin will decide the extra pay.</div>';
     else{if(i.half==='first')note='<div class="note">Your first-half leave is approved. Your shift today starts at '+t12(fromMin(i.effS))+'.</div>';
-      const lm=nm-i.effS;if(lm>=LATE_GRACE)note+='<div class="note warn">Your shift started at '+t12(fromMin(i.effS))+'. Checking in now will be marked late'+(lm>=60?', with a possible '+rs(lateCut(lm))+' cut (after admin approval)':'')+'.</div>'}}
+      const lm=nm-i.effS;if(lm>LATE_GRACE)note+='<div class="note warn">Your shift started at '+t12(fromMin(i.effS))+'. Checking in now will be marked late, with a possible '+rs(lateCut(lm))+' cut (after admin approval). Today, time until '+t12(fromMin(toMin(s.end)+lateOtShift(lm)))+' will not count as overtime.</div>'}}
   else if(r.out){state='Checked out at '+t12(r.out)+'.'}
   else{state=onBreak?'On break since '+t12(onBreak.in):'Working since '+t12(r.in);
     if(s.perms&&s.perms.breaks)btns+=onBreak?'<button class="btn ok" data-act="breakOut">Break Out</button>':'<button class="btn" data-act="breakIn">Break In</button>';
@@ -773,10 +776,12 @@ function sHome(){
   '<section class="panel stack"><h3>Paid leave</h3><div class="row" style="gap:24px"><div><span class="clock">'+b.available+'</span><div class="small muted">Available now</div></div><div><span class="clock">'+b.used+'<span class="muted" style="font-size:16px"> / '+b.total+'</span></span><div class="small muted">Used this leave year</div></div></div><span class="small muted">Leave year '+fdshort(b.ly.start)+' – '+fdate(b.ly.end)+'</span></section></div>'}
 function checkoutModal(){
   const s=me();const t=nowHM();const i=dayInfo(s,today());const o=toMin(t),e=toMin(s.end);const holiday=i.kind==='holidaywork';
-  const otMin=!holiday&&i.half!=='second'?o-e:0;const ot=otMin>=OT_MIN;const early=!holiday&&o<i.effE;const em=early?i.effE-o:0;
+  const otFrom=e+(i.kind==='present'?lateOtShift(i.lateMin||0):0);
+  const otMin=!holiday&&i.half!=='second'?o-otFrom:0;const ot=otMin>=OT_MIN;const early=!holiday&&o<i.effE;const em=early?i.effE-o:0;
   ui.modal=()=>'<form class="stack" data-form="checkout"><div class="spread"><h2>Check Out · '+t12(t)+'</h2><button type="button" class="btn sm" data-act="close">Close</button></div>'+
   (holiday?'<p class="muted" style="margin:0">Today is '+esc(i.offName)+'. Your time will be recorded as holiday work. You can add a reason when you send the attendance report.</p>':'')+
-  (ot?'<div class="note">Overtime today: <b>'+minToHM(otMin)+'</b> after '+t12(s.end)+' (paid as '+otUnits(otMin)+' hr, about '+rs(otAmount(otMin,+s.otRate||0))+' after admin approval). Write the reason now. It will appear in your report automatically.</div><label class="f">Why did you work overtime?<textarea id="co-ot" name="ot" required placeholder="e.g. Client asked for an urgent revision"></textarea></label>':'')+
+  (!holiday&&otFrom>e&&o>e&&!ot?'<div class="note">You came in late today, so time until '+t12(fromMin(otFrom))+' is not counted as overtime.</div>':'')+
+  (ot?'<div class="note">Overtime today: <b>'+minToHM(otMin)+'</b> after '+t12(fromMin(otFrom))+(otFrom>e?' (you came in late, so overtime starts later today)':'')+' (paid as '+otUnits(otMin)+' hr, about '+rs(otAmount(otMin,+s.otRate||0))+' after admin approval). Write the reason now. It will appear in your report automatically.</div><label class="f">Why did you work overtime?<textarea id="co-ot" name="ot" required placeholder="e.g. Client asked for an urgent revision"></textarea></label>':'')+
   (early?'<div class="note warn">Your shift ends at '+t12(fromMin(i.effE))+'. You are leaving '+minToHM(em)+' early. '+(earlyCut(em)?'A cut of '+rs(earlyCut(em))+' may apply after admin approval.':'No cut for up to 45 minutes.')+' Apply for a halfday leave instead if you are taking half the day off.</div>':'')+
   (!holiday&&!ot&&!early?'<p class="muted" style="margin:0">Your day is complete. Check out now?</p>':'')+
   '<button class="btn primary big" type="submit">Check Out</button></form>';render()}
@@ -959,7 +964,7 @@ document.addEventListener('submit',async e=>{
       if(!S.clients.includes(client))await setDoc(doc(db,'config','clients'),{list:S.clients.concat([client])});
       const now=!admin&&v.when==='now';
       const hist=[{d:today(),t:nowHM(),a:'create',p:0,n:uid()}];if(now)hist.push({d:today(),t:nowHM(),a:'start',p:0,n:uid()});
-      const task={title:v.title.trim(),client,due:v.due,status:now?'started':'new',progress:0,sid,by:admin?meName()+' (assigned)':'Self',created:today(),hist};
+      const task={title:v.title.trim(),client,due:v.due,status:now?'started':'new',progress:0,sid,by:admin?meName()+' (assigned)':'Self',created:today(),createdMs:Date.now(),hist};
       await addDoc(collection(db,'tasks'),task);log(sid,(admin?'Task assigned by '+meName()+': ':now?'Added and started task: ':'Added task (start later): ')+task.title);return true},admin?'Task assigned':(v.when==='now'?'Task added and started':'Task added to Not started yet'));
     if(ok){ui.modal=null;render()}return}
   if(k==='pastTask'){
@@ -970,7 +975,7 @@ document.addEventListener('submit',async e=>{
     if(v.startDate&&v.endDate&&v.endDate<v.startDate){toast('End date must be on or after start date');return}
     const ok=await run(async()=>{
       if(!S.clients.includes(client))await setDoc(doc(db,'config','clients'),{list:S.clients.concat([client])});
-      const task={title:v.title.trim(),client,past:true,month:m,due:monthEnd(m),status:p===100?'done':'paused',progress:p,sid,by:admin?meName()+' (past work)':'Self (past work)',created:today(),hist:[]};
+      const task={title:v.title.trim(),client,past:true,month:m,due:monthEnd(m),status:p===100?'done':'paused',progress:p,sid,by:admin?meName()+' (past work)':'Self (past work)',created:today(),createdMs:Date.now(),hist:[]};
       if(hours)task.hours=hours;if(v.startDate)task.startDate=v.startDate;if(v.endDate)task.endDate=v.endDate;if(v.finishBy)task.finishBy=v.finishBy;
       await addDoc(collection(db,'tasks'),task);log(sid,'Added past work for '+fmonth(m)+': '+task.title+(admin?' (by '+meName()+')':''));return true},'Past work saved');
     if(ok){ui.modal=null;render()}return}
