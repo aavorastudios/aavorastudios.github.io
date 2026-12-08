@@ -92,6 +92,16 @@ service cloud.firestore {
       allow update, delete: if isAdmin();
     }
 
+    // ---------- shift changes (approved in advance) ----------
+    match /shifts/{id} {
+      allow read: if isAdmin() || (isStaff() && resource.data.sid == mySid());
+      allow create: if isAdmin() || (isStaff()
+        && request.resource.data.sid == mySid()
+        && request.resource.data.status == 'pending'
+        && !('by' in request.resource.data));
+      allow update, delete: if isAdmin();
+    }
+
     match /holidays/{d} {
       allow read: if hasProfile();
       allow write: if isAdmin();

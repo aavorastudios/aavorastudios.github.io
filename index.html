@@ -224,7 +224,7 @@ const midOf=st=>Math.round((toMin(st.start)+toMin(st.end))/2);
 const halfLabel=(st,h)=>h==='first'?'First half ('+t12(st.start)+' – '+t12(fromMin(midOf(st)))+')':'Second half ('+t12(fromMin(midOf(st)))+' – '+t12(st.end)+')';
 
 /* ---------- state ---------- */
-const emptyState=()=>({staff:[],att:{},leaves:[],tasks:[],holidays:[],clients:DEFAULT_CLIENTS.slice(),items:[],reports:[],log:[],history:[],loaded:{}});
+const emptyState=()=>({staff:[],att:{},leaves:[],shifts:[],tasks:[],holidays:[],clients:DEFAULT_CLIENTS.slice(),items:[],reports:[],log:[],history:[],loaded:{}});
 let S=emptyState();
 let ui={user:null,view:null,sel:null,tab:'att',month:null,modal:null,err:'',filter:{staff:'',status:''},report:null,salaryStaff:null,attStaff:null,setup:null,busy:false,boot:true};
 const staffById=id=>S.staff.find(s=>s.id===id);
@@ -261,6 +261,7 @@ function startSubs(){
   if(u.role==='admin'){
     listen(collection(db,'staff'),s=>{S.staff=docs(s).sort((a,b)=>a.name.localeCompare(b.name))},'staff');
     listen(collection(db,'leaves'),s=>{S.leaves=docs(s)},'leaves');
+    listen(collection(db,'shifts'),s=>{S.shifts=docs(s)},'shifts');
     listen(collection(db,'tasks'),s=>{S.tasks=docs(s)},'tasks');
     listen(collection(db,'items'),s=>{S.items=docs(s);deriveReports()},'items');
     listen(query(collection(db,'log'),orderBy('ts','desc'),limit(400)),s=>{S.log=docs(s)},'log');
@@ -269,6 +270,7 @@ function startSubs(){
     const sid=u.sid;
     listen(doc(db,'staff',sid),s=>{S.staff=s.exists()?[Object.assign({id:s.id},s.data())]:[]},'staff');
     listen(query(collection(db,'leaves'),where('sid','==',sid)),s=>{S.leaves=docs(s)},'leaves');
+    listen(query(collection(db,'shifts'),where('sid','==',sid)),s=>{S.shifts=docs(s)},'shifts');
     listen(query(collection(db,'tasks'),where('sid','==',sid)),s=>{S.tasks=docs(s)},'tasks');
     listen(query(collection(db,'items'),where('sid','==',sid)),s=>{S.items=docs(s);deriveReports()},'items');
   }
@@ -324,8 +326,13 @@ const taskEvent=(k,a,p)=>({d:today(),t:nowHM(),a,p:p==null?k.progress:p,n:uid()}
 /* ---------- day calculation ---------- */
 function workedMin(r,d){if(!r||!r.in)return 0;const end=r.out||(d===today()?nowHM():null);if(!end)return 0;
   const br=(r.breaks||[]).reduce((a,b)=>a+(b.out?toMin(b.out)-toMin(b.in):0),0);return Math.max(0,toMin(end)-toMin(r.in)-br)}
+/* ---------- shift changes (approved in advance) ---------- */
+const shiftLen=st=>toMin(st.end)-toMin(st.start);
+function shiftOn(sid,d){const l=(S.shifts||[]).filter(x=>x.sid===sid&&x.status==='approved'&&x.from<=d&&x.to>=d);if(!l.length)return null;return l.sort((a,b)=>(a.createdMs||0)-(b.createdMs||0))[l.length-1]}
+function dayShift(st,d){if(!st)return st;const x=shiftOn(st.id,d);return x?Object.assign({},st,{start:x.start,end:x.end,shiftChange:x}):st}
 function dayInfo(st,d){
-  const t=today();const r=rec(st.id,d);const info={date:d,rec:r};
+  st=dayShift(st,d);
+  const t=today();const r=rec(st.id,d);const info={date:d,rec:r,shift:st.shiftChange?{start:st.start,end:st.end}:null};
   if(d>t||(st.joined&&d<st.joined)){info.kind='future';return info}
   const sun=isSunday(d),hol=isHoliday(d);
   info.breakMin=r?(r.breaks||[]).reduce((a,b)=>a+(b.out?toMin(b.out)-toMin(b.in):0),0):0;
@@ -342,7 +349,7 @@ function dayInfo(st,d){
   info.kind='present';info.lateMin=Math.max(0,toMin(r.in)-effS);const nr=d>=NEW_LATE_RULES_FROM;info.late=nr?info.lateMin>LATE_GRACE:info.lateMin>=LATE_GRACE;info.lateCut=nr?lateCut(info.lateMin):oldLateCut(info.lateMin);
   const inM=toMin(r.in);
   // From 1 Dec: coming early lets you leave early once the full shift hours are done (10–6 instead of 11–7)
-  const reqEnd=nr?Math.min(effE,inM+(effE-effS)):effE;info.reqEnd=reqEnd;info.nr=nr;
+  const reqEnd=effE;info.reqEnd=reqEnd; // a different shift must be set in advance as a Shift changeinfo.nr=nr;
   if(r.out){const o=toMin(r.out);if(o<reqEnd){info.earlyMin=reqEnd-o;info.earlyCut=earlyCut(info.earlyMin)}
     if(nr&&inM<effS){const came=effS-inM;const used=Math.max(0,Math.min(came,effE-o));if(came-used>=EARLY_IN_MIN){info.earlyIn=came-used;info.earlyInUsed=used}}
     if(half!=='second'){const otFrom=eMin+(nr?lateOtShift(info.lateMin):0);info.otFrom=otFrom;if(o-otFrom>=OT_MIN){info.otMin=o-otFrom;info.otAmt=otAmount(info.otMin,+st.otRate||0,nr)}}}
@@ -363,6 +370,7 @@ function statusPills(i){
   p.push('<span class="pill p-ok">Present</span>');
   if(i.half)p.push('<span class="pill p-violet">Halfday '+(i.half==='first'?'1st half':'2nd half')+' · '+(i.paid>=0.5?'Paid':'Unpaid')+'</span>');
   if(i.late)p.push('<span class="pill p-warn">Late '+i.lateMin+'m</span>');
+  if(i.shift)p.push('<span class="pill p-violet">Shift '+t12(i.shift.start)+' – '+t12(i.shift.end)+'</span>');
   if(i.earlyIn)p.push('<span class="pill p-info">Came '+minToHM(i.earlyIn)+' early</span>');
   if(i.earlyMin)p.push('<span class="pill p-warn">Left '+minToHM(i.earlyMin)+' early</span>');
   if(i.otMin)p.push('<span class="pill p-info">OT '+minToHM(i.otMin)+'</span>');
@@ -382,7 +390,7 @@ function monthSummary(st,month){
 /* ---------- report items ---------- */
 const TYPE_LABEL={absent:'Absent','absent-half':'Absent (other half)',late:'Late (cut)',latemark:'Latemark',early:'Left early',earlyin:'Came early',overtime:'Overtime','leave-paid':'Paid leave','leave-unpaid':'Unpaid leave','half-paid':'Halfday (paid leave)','half-unpaid':'Halfday (unpaid)',holidaywork:'Worked on holiday',nocheckout:'Checkout missing'};
 function itemsForDay(st,d){
-  const items=[];const i=dayInfo(st,d);
+  st=dayShift(st,d);const items=[];const i=dayInfo(st,d);
   if(i.working||i.kind==='notyet'||i.kind==='future')return items;
   const add=(type,amt,detail,reason,extra)=>items.push(Object.assign({date:d,type,amt,detail:detail||'',reason:reason||''},extra||{}));
   if(i.kind==='absent')add('absent',-(+st.absentCut||0),'Did not check in');
@@ -438,7 +446,7 @@ function render(preserve){
   else html=ui.user?shell():loginView();
   app.innerHTML=html+(ui.modal?'<div class="modal-bg" data-act="closeBg"><div class="modal" role="dialog" aria-modal="true">'+ui.modal()+'</div></div>':'')+(ui.toast?'<div class="toast" role="status">'+esc(ui.toast)+'</div>':'');
   if(preserve){for(const id in saved){const el=document.getElementById(id);if(!el)continue;if('c' in saved[id])el.checked=saved[id].c;else if(el.value!==saved[id].v)el.value=saved[id].v}
-    syncLeaveForm();syncClientSel();
+    syncLeaveForm();syncClientSel();syncShiftEnd();
     if(focusId){const el=document.getElementById(focusId);if(el){el.focus();try{if(selS!=null)el.setSelectionRange(selS,selE)}catch(e){}}}}
   window.scrollTo(0,y)}
 let toastT;function toast(m){ui.toast=m;render(true);clearTimeout(toastT);toastT=setTimeout(()=>{ui.toast=null;render(true)},2800)}
@@ -463,9 +471,9 @@ function loginView(){
 
 function navItems(){
   if(ui.user.role==='admin'){
-    const pl=S.leaves.filter(l=>l.status==='pending').length;
+    const pl=S.leaves.filter(l=>l.status==='pending').length;const ps=(S.shifts||[]).filter(x=>x.status==='pending').length;
     const pr=S.items.filter(i=>i.decision==='pending').length;
-    return[['dash','Dashboard'],['staff','Staff'],['att','Attendance'],['tasks','Tasks'],['leaves','Leave Requests',pl],['salary','Salary',pr],['holidays','Holidays'],['profile','Account']];
+    return[['dash','Dashboard'],['staff','Staff'],['att','Attendance'],['tasks','Tasks'],['leaves','Leave Requests',pl],['shifts','Shift Changes',ps],['salary','Salary',pr],['holidays','Holidays'],['profile','Account']];
   }
   const p=(me()&&me().perms)||{};const n=[['home','Today']];
   if(p.tasks)n.push(['tasks','Tasks']);if(p.attendance)n.push(['att','Attendance']);if(p.leave)n.push(['leave','Leave']);if(p.report)n.push(['report','Send Report']);n.push(['profile','Profile']);
@@ -483,7 +491,7 @@ function shell(){
   '<main class="main"><div class="main-in">'+(ready?view():loadingBox)+'</div></main></div>'}
 function view(){
   const v=ui.view;
-  if(ui.user.role==='admin'){if(v==='dash')return aDash();if(v==='staff')return ui.sel?aStaffDetail():aStaff();if(v==='att')return attView(true);if(v==='tasks')return tasksView(true);if(v==='leaves')return aLeaves();if(v==='salary')return aSalary();if(v==='holidays')return aHolidays();if(v==='profile')return profileView()}
+  if(ui.user.role==='admin'){if(v==='dash')return aDash();if(v==='staff')return ui.sel?aStaffDetail():aStaff();if(v==='att')return attView(true);if(v==='tasks')return tasksView(true);if(v==='leaves')return aLeaves();if(v==='shifts')return aShifts();if(v==='salary')return aSalary();if(v==='holidays')return aHolidays();if(v==='profile')return profileView()}
   else{if(v==='home')return sHome();if(v==='tasks')return tasksView(false);if(v==='att')return attView(false);if(v==='leave')return sLeave();if(v==='report')return sReport();if(v==='profile')return profileView()}
   return ''}
 const head=(t,sub,right)=>'<div class="spread"><div><h1>'+t+'</h1>'+(sub?'<p class="muted" style="margin:4px 0 0">'+sub+'</p>':'')+'</div>'+(right||'')+'</div>';
@@ -502,11 +510,12 @@ function liveStatus(st){
   if(i.kind==='holidaywork')p+=' <span class="pill p-info">Holiday work</span>';
   if(i.late)p+=' <span class="pill p-warn">Late '+i.lateMin+'m</span>';
   if(i.half)p+=' <span class="pill p-violet">Halfday</span>';
+  if(i.shift)p+=' <span class="pill p-violet">Shift '+t12(i.shift.start)+'–'+t12(i.shift.end)+'</span>';
   return{p,k:br?'break':'in',late:i.late}}
 function aDash(){
   const t=today();const ls=activeStaff().map(s=>({s,l:liveStatus(s)}));
   const inC=ls.filter(x=>x.l.k==='in'||x.l.k==='break').length,brC=ls.filter(x=>x.l.k==='break').length,lateC=ls.filter(x=>x.l.late).length,outC=ls.filter(x=>x.l.k==='out').length;
-  const pl=S.leaves.filter(l=>l.status==='pending');
+  const pl=S.leaves.filter(l=>l.status==='pending');const psh=(S.shifts||[]).filter(x=>x.status==='pending');
   const pr=S.reports.filter(r=>r.items.some(i=>i.decision==='pending'));
   const recent=S.log.slice(0,8).map(l=>'<div><b>'+esc((staffById(l.sid)||{}).name||'')+'</b> · '+esc(l.txt)+'<div class="small muted mono">'+esc(l.t)+'</div></div>').join('');
   return head('Hello, '+esc(meName()),fdate(t)+', '+DAYS[pd(t).getDay()])+
@@ -514,7 +523,7 @@ function aDash(){
   '<div class="grid g3">'+stat(inC,'Checked in today')+stat(lateC,'Came late')+stat(brC,'On break now')+stat(outC,'Not checked in')+'</div>'+
   (ls.length?'<section class="stack"><h2>Today</h2><div class="cards">'+ls.map(({s,l})=>'<button class="card" style="text-align:left" data-act="openStaff" data-id="'+s.id+'"><div class="spread"><b>'+esc(s.name)+'</b><span class="small muted">'+esc(s.role)+'</span></div><div class="row" style="gap:6px">'+l.p+'</div><div class="small muted">Shift '+t12(s.start)+' – '+t12(s.end)+' · '+S.tasks.filter(x=>x.sid===s.id&&x.status!=='done').length+' open tasks</div></button>').join('')+'</div></section>':'')+
   '<div class="grid g2"><section class="panel stack"><h3>Waiting for approval</h3>'+
-  (pl.length||pr.length?(pl.map(l=>'<div class="spread"><span><b>'+esc((staffById(l.sid)||{}).name||'?')+'</b> · leave '+fdshort(l.from)+(l.to!==l.from?' – '+fdshort(l.to):'')+'</span><button class="btn sm" data-act="nav" data-v="leaves">Review</button></div>').join('')+
+  (pl.length||pr.length||psh.length?(psh.map(x=>'<div class="spread"><span><b>'+esc((staffById(x.sid)||{}).name||'?')+'</b> · shift '+t12(x.start)+'–'+t12(x.end)+' on '+fdshort(x.from)+(x.to!==x.from?' – '+fdshort(x.to):'')+'</span><button class="btn sm" data-act="nav" data-v="shifts">Review</button></div>').join('')+pl.map(l=>'<div class="spread"><span><b>'+esc((staffById(l.sid)||{}).name||'?')+'</b> · leave '+fdshort(l.from)+(l.to!==l.from?' – '+fdshort(l.to):'')+'</span><button class="btn sm" data-act="nav" data-v="leaves">Review</button></div>').join('')+
   pr.map(r=>'<div class="spread"><span><b>'+esc((staffById(r.sid)||{}).name||'?')+'</b> · report for '+fmonth(r.month)+'</span><button class="btn sm" data-act="goSalary" data-id="'+r.sid+'" data-m="'+r.month+'">Review</button></div>').join('')):'<p class="muted" style="margin:0">Nothing pending.</p>')+
   '</section><section class="panel stack"><h3>Recent activity</h3><div class="timeline">'+(recent||'<p class="muted">No activity yet.</p>')+'</div></section></div>'}
 
@@ -709,13 +718,35 @@ function leaveTable(list,admin){
     const st=l.status==='pending'?'<span class="pill p-warn">Waiting for approval</span>':l.status==='approved'?'<span class="pill p-ok">Approved</span><div class="small muted">'+paid+' paid · '+(days-paid)+' unpaid</div>':'<span class="pill p-bad">Not approved</span>';
     return '<tr>'+(admin?'<td><b>'+esc(s.name||'?')+'</b></td>':'')+'<td class="mono">'+fdshort(l.from)+(l.to!==l.from?' – '+fdshort(l.to):'')+'<div class="small muted">'+days+' day'+(days===1?'':'s')+'</div></td><td>'+(l.type==='half'?'Halfday<div class="small muted">'+esc(halfLabel(s,l.half))+'</div>':'Full day')+'</td><td>'+esc(l.reason)+'</td><td>'+st+(l.by?'<div class="small muted">by '+esc(l.by)+'</div>':'')+'</td>'+
     (admin?'<td>'+(l.status==='pending'?'<div class="row" style="gap:6px;flex-wrap:nowrap"><button class="btn sm ok" data-act="lApprove" data-id="'+l.id+'">Approve</button><button class="btn sm bad" data-act="lReject" data-id="'+l.id+'">Not approve</button></div>':'')+'</td>':'')+'</tr>'}).join('')+'</tbody></table></div>'}
+function shiftTable(list,admin){
+  if(!list.length)return '<div class="empty">No shift changes yet.</div>';
+  list=list.slice().sort((a,b)=>(a.status==='pending'?0:1)-(b.status==='pending'?0:1)||(a.from<b.from?1:-1));
+  return '<div class="tbl-wrap"><table><thead><tr>'+(admin?'<th>Staff</th>':'')+'<th>Dates</th><th>New shift</th><th>Reason</th><th>Status</th>'+(admin?'<th></th>':'')+'</tr></thead><tbody>'+
+  list.map(x=>{const s=staffById(x.sid)||{};
+    const st=x.status==='pending'?'<span class="pill p-warn">Waiting for approval</span>':x.status==='approved'?'<span class="pill p-ok">Approved</span>':'<span class="pill p-bad">Not approved</span>';
+    return '<tr>'+(admin?'<td><b>'+esc(s.name||'?')+'</b><div class="small muted">Usual '+t12(s.start)+' – '+t12(s.end)+'</div></td>':'')+'<td class="mono">'+fdshort(x.from)+(x.to!==x.from?' – '+fdshort(x.to):'')+'</td><td class="mono"><b>'+t12(x.start)+' – '+t12(x.end)+'</b></td><td>'+esc(x.reason)+'</td><td>'+st+(x.by?'<div class="small muted">by '+esc(x.by)+'</div>':'')+'</td>'+
+    (admin?'<td>'+(x.status==='pending'?'<div class="row" style="gap:6px;flex-wrap:nowrap"><button class="btn sm ok" data-act="shApprove" data-id="'+x.id+'">Approve</button><button class="btn sm bad" data-act="shReject" data-id="'+x.id+'">Not approve</button></div>':x.status==='approved'?'<button class="btn sm" data-act="shReject" data-id="'+x.id+'">Cancel</button>':'')+'</td>':'')+'</tr>'}).join('')+'</tbody></table></div>'}
+function aShifts(){return head('Shift Changes','A different shift for a day (for example 10–6 or 1–9) must be approved here in advance. That day, late, early, overtime and the 20-minute buffer are counted from the new shift.','<button class="btn primary" data-act="shiftForm">+ Set shift for staff</button>')+shiftTable(S.shifts||[],true)}
+function shiftFormModal(){
+  const admin=ui.user.role==='admin';const t=today();const s0=admin?activeStaff()[0]:me();if(!s0){toast('Add staff first');return}
+  ui.modal=()=>'<form class="stack" data-form="shift"><div class="spread"><h2>'+(admin?'Set a shift change':'Request a shift change')+'</h2><button type="button" class="btn sm" data-act="close">Close</button></div>'+
+  '<p class="muted" style="margin:0">The shift is always the same length as the usual shift ('+minToHM(shiftLen(s0))+'). Pick when it starts; the end time is set automatically.</p>'+
+  '<div class="grid g2">'+(admin?'<label class="f">Staff<select id="sh-staff" name="sid" data-chg="shStaff">'+activeStaff().map(s=>'<option value="'+s.id+'">'+esc(s.name)+' · usual '+t12(s.start)+'–'+t12(s.end)+'</option>').join('')+'</select></label><span></span>':'')+
+  '<label class="f">From<input id="sh-from" name="from" type="date" required value="'+t+'"'+(admin?'':' min="'+t+'"')+'></label><label class="f">To<input id="sh-to" name="to" type="date" required value="'+t+'"'+(admin?'':' min="'+t+'"')+'></label>'+
+  '<label class="f">New start time<input id="sh-start" name="start" type="time" required value="10:00"></label><div class="f" style="font-weight:600;font-size:12.5px;color:var(--muted)">Ends at<div id="sh-end" style="font-size:16px;color:var(--ink);padding:8px 0">'+t12(fromMin(Math.min(1439,600+shiftLen(s0))))+'</div></div></div>'+
+  '<label class="f">Reason<textarea id="sh-reason" name="reason" required placeholder="e.g. Client shoot in the evening"></textarea></label>'+
+  '<button class="btn primary" type="submit">'+(admin?'Save shift change':'Send request')+'</button></form>';render();syncShiftEnd()}
+function syncShiftEnd(){const el=document.getElementById('sh-start'),out=document.getElementById('sh-end');if(!el||!out)return;
+  const sel=document.getElementById('sh-staff');const st=sel?staffById(sel.value):me();if(!st||!el.value)return;const e=toMin(el.value)+shiftLen(st);
+  out.textContent=e>1439?'Too late – the shift must end by midnight':t12(fromMin(e))}
 function aLeaves(){return head('Leave Requests','Approving deducts from the paid leave balance automatically. Days beyond the balance count as unpaid.')+leaveTable(S.leaves,true)}
 function sLeave(){
   const s=me();const b=balance(s,today());
   return head('Leave','Apply here before taking leave. An admin will approve it.','<button class="btn primary" data-act="leaveForm">+ Apply for leave</button>')+
   '<div class="grid g3">'+stat(b.available,'Available now')+stat(b.used,'Used this leave year')+stat(b.usedMonth,'Used this month')+stat(b.total,s.leaveType==='yearly'?'Total for the year':'Total for the year ('+s.leaveCount+' per month)')+'</div>'+
   '<div class="note">Leave year: <b>'+fdate(b.ly.start)+' – '+fdate(b.ly.end)+'</b>. '+(s.leaveType==='monthly'?'You get '+s.leaveCount+' paid leave each month. Unused leave carries forward until the end of the leave year. Earned so far: '+b.earned+'.':'Your full yearly paid leave is available from the start of the leave year.')+'</div>'+
-  leaveTable(S.leaves.filter(l=>l.sid===s.id),false)}
+  leaveTable(S.leaves.filter(l=>l.sid===s.id),false)+
+  '<div class="spread" style="margin-top:10px"><div><h2>Shift change</h2><p class="muted" style="margin:4px 0 0">Working a different shift on a day (for example 10–6 or 1–9)? Request it here in advance so it is counted correctly.</p></div><button class="btn primary" data-act="shiftForm">+ Request shift change</button></div>'+shiftTable((S.shifts||[]).filter(x=>x.sid===s.id),false)}
 function leaveFormModal(){const t=today();const s=me();
   ui.modal=()=>'<form class="stack" data-form="leave"><div class="spread"><h2>Apply for leave</h2><button type="button" class="btn sm" data-act="close">Close</button></div>'+
   '<label class="f">Leave type<select id="lv-type" name="kind" data-chg="leaveType"><option value="full">Full day leave</option><option value="half">Halfday leave</option></select></label>'+
@@ -761,7 +792,7 @@ function aSalary(){
 
 /* ---------- staff: home ---------- */
 function sHome(){
-  const s=me();const t=today();ensureMonth(t.slice(0,7));const r=rec(s.id,t)||{};const i=dayInfo(s,t);
+  const s=dayShift(me(),today());const t=today();ensureMonth(t.slice(0,7));const r=rec(s.id,t)||{};const i=dayInfo(s,t);
   const onBreak=(r.breaks||[]).find(b=>!b.out);const nm=toMin(nowHM());
   let state,btns='',note='';const off=i.kind==='sunday'||i.kind==='holiday';
   if(!monthWait[t.slice(0,7)])state='Loading…';
@@ -780,7 +811,7 @@ function sHome(){
   const ord={started:0,paused:1,new:2};const my=open.slice().sort((a,c)=>ord[a.status]-ord[c.status]).slice(0,5);
   const cnt=st=>open.filter(k=>k.status===st).length;
   const taskSummary=open.length?'<div class="row" style="gap:6px"><span class="pill p-acc">In progress '+cnt('started')+'</span><span class="pill p-warn">Paused '+cnt('paused')+'</span><span class="pill p-mute">Not started yet '+cnt('new')+'</span></div>':'';
-  return head('Hello, '+esc(s.name.split(' ')[0]),fdate(t)+', '+DAYS[pd(t).getDay()]+' · Shift '+t12(s.start)+' – '+t12(s.end))+
+  return head('Hello, '+esc(s.name.split(' ')[0]),fdate(t)+', '+DAYS[pd(t).getDay()]+' · '+(s.shiftChange?'Today\'s shift (changed) ':'Shift ')+t12(s.start)+' – '+t12(s.end))+
   (!ui.user.pwChanged?'<div class="note warn">You are still using the starting password. Please change it from Profile.</div>':'')+
   '<section class="panel punchbox"><div class="stack" style="gap:6px"><div class="row" style="gap:12px"><span class="clock" id="liveClock">'+t12(nowHM())+'</span><span class="muted">'+state+'</span></div>'+
   '<div class="row" style="gap:6px">'+(i.kind==='present'||i.kind==='holidaywork'?statusPills(i):'')+'</div>'+
@@ -789,7 +820,7 @@ function sHome(){
   '<div class="grid g2">'+(s.perms&&s.perms.tasks?'<section class="panel stack"><div class="spread"><h3>Open tasks</h3><button class="btn sm" data-act="nav" data-v="tasks">See all</button></div>'+taskSummary+(my.length?my.map(k=>'<div><div class="spread"><b>'+esc(k.title)+'</b><span class="pill '+TS[k.status][1]+'">'+TS[k.status][0]+'</span></div><div class="row small muted" style="gap:8px"><div class="bar" style="flex:1"><i style="width:'+k.progress+'%"></i></div>'+k.progress+'%</div></div>').join(''):'<p class="muted" style="margin:0">No open tasks. Add today\'s work.</p>')+'</section>':'')+
   '<section class="panel stack"><h3>Paid leave</h3><div class="row" style="gap:24px"><div><span class="clock">'+b.available+'</span><div class="small muted">Available now</div></div><div><span class="clock">'+b.used+'<span class="muted" style="font-size:16px"> / '+b.total+'</span></span><div class="small muted">Used this leave year</div></div></div><span class="small muted">Leave year '+fdshort(b.ly.start)+' – '+fdate(b.ly.end)+'</span></section></div>'}
 function checkoutModal(){
-  const s=me();const t=nowHM();const i=dayInfo(s,today());const o=toMin(t),e=toMin(s.end);const holiday=i.kind==='holidaywork';
+  const s=dayShift(me(),today());const t=nowHM();const i=dayInfo(s,today());const o=toMin(t),e=toMin(s.end);const holiday=i.kind==='holidaywork';
   const otFrom=e+(i.kind==='present'?lateOtShift(i.lateMin||0):0);
   const otMin=!holiday&&i.half!=='second'?o-otFrom:0;const ot=otMin>=OT_MIN;const reqEnd=i.reqEnd!=null?i.reqEnd:i.effE;const early=!holiday&&o<reqEnd;const em=early?reqEnd-o:0;
   ui.modal=()=>'<form class="stack" data-form="checkout"><div class="spread"><h2>Check Out · '+t12(t)+'</h2><button type="button" class="btn sm" data-act="close">Close</button></div>'+
@@ -903,6 +934,10 @@ document.addEventListener('click',async e=>{
       await run(()=>updateDoc(doc(db,'tasks',id),{status:'paused',progress:p,hist:arrayUnion(taskEvent(k,'pause',p))}));log(k.sid,'Paused task at '+p+'%: '+k.title);break}
     case 'tDelAsk':ui.modal=()=>'<div class="stack"><h2>Delete this task?</h2><p class="muted" style="margin:0">'+esc(S.tasks.find(x=>x.id===id).title)+'</p><div class="row" style="justify-content:flex-end"><button class="btn" data-act="close">Cancel</button><button class="btn bad" data-act="tDel" data-id="'+id+'">Delete</button></div></div>';break;
     case 'tDel':ui.modal=null;await run(()=>deleteDoc(doc(db,'tasks',id)),'Task deleted');break;
+    case 'shiftForm':shiftFormModal();return;
+    case 'shApprove':case 'shReject':{const x=(S.shifts||[]).find(y=>y.id===id);const ok=a==='shApprove';
+      await run(()=>updateDoc(doc(db,'shifts',id),{status:ok?'approved':'rejected',by:meName(),decidedAt:stamp()}),ok?'Shift change approved':'Shift change not approved');
+      log(x.sid,'Shift change '+t12(x.start)+'–'+t12(x.end)+' ('+fdshort(x.from)+') '+(ok?'approved':'not approved')+' by '+meName());return}
     case 'lApprove':case 'lReject':{const l=S.leaves.find(x=>x.id===id);const ok=a==='lApprove';
       const upd={status:ok?'approved':'rejected',by:meName()};if(ok)upd.alloc=allocate(l);
       await run(()=>updateDoc(doc(db,'leaves',id),upd),ok?'Leave approved':'Leave not approved');log(l.sid,'Leave '+(ok?'approved':'not approved')+' ('+fdshort(l.from)+') by '+meName());return}
@@ -923,7 +958,7 @@ document.addEventListener('click',async e=>{
     case 'cancelReport':ui.report=null;break;
     case 'backup':await run(async()=>{
         const out={exportedAt:stamp(),by:meName()};
-        for(const c of ['staff','att','tasks','leaves','items','holidays','history','log','logins']){const sn=await getDocs(collection(db,c));out[c]=sn.docs.map(d=>{const x=d.data();for(const k in x)if(x[k]&&x[k].toMillis)x[k]=new Date(x[k].toMillis()).toISOString();return Object.assign({id:d.id},x)})}
+        for(const c of ['staff','att','tasks','leaves','shifts','items','holidays','history','log','logins']){const sn=await getDocs(collection(db,c));out[c]=sn.docs.map(d=>{const x=d.data();for(const k in x)if(x[k]&&x[k].toMillis)x[k]=new Date(x[k].toMillis()).toISOString();return Object.assign({id:d.id},x)})}
         const blob=new Blob([JSON.stringify(out,null,1)],{type:'application/json'});const u=URL.createObjectURL(blob);const lk=document.createElement('a');lk.href=u;lk.download='aavora-portal-backup-'+today()+'.json';document.body.appendChild(lk);lk.click();lk.remove();setTimeout(()=>URL.revokeObjectURL(u),2000)},'Backup downloaded');return;
     default:return;
   }
@@ -937,8 +972,9 @@ document.addEventListener('change',e=>{
   else if(c==='salStaff')ui.salaryStaff=el.value;
   else if(c==='clientSel'){syncClientSel();return}
   else if(c==='leaveType'){syncLeaveForm();return}
+  else if(c==='shStaff'){syncShiftEnd();return}
   render()});
-document.addEventListener('input',e=>{const el=e.target;if(el.dataset&&el.dataset.k!=null&&ui.report){ui.report.items[+el.dataset.k].reason=el.value}});
+document.addEventListener('input',e=>{const el=e.target;if(el.id==='sh-start'){syncShiftEnd();return}if(el.dataset&&el.dataset.k!=null&&ui.report){ui.report.items[+el.dataset.k].reason=el.value}});
 document.addEventListener('submit',async e=>{
   const f=e.target;const k=f.dataset.form;if(!k)return;e.preventDefault();const v=Object.fromEntries(new FormData(f).entries());
   if(k==='login'){doLogin(v.u,v.p);return}
@@ -999,6 +1035,13 @@ document.addEventListener('submit',async e=>{
     const l={sid:ui.user.sid,from:v.from,to,type:half?'half':'full',half,reason:v.reason.trim(),status:'pending',applied:today()};
     if(!leaveDates(l).length){toast('These dates are only Sundays or holidays');return}
     const ok=await run(async()=>{await addDoc(collection(db,'leaves'),l);log(l.sid,'Applied for '+(half?'halfday':'leave')+': '+fdshort(l.from)+(l.to!==l.from?' – '+fdshort(l.to):''));return true},'Leave request sent');
+    if(ok){ui.modal=null;render()}return}
+  if(k==='shift'){const admin=ui.user.role==='admin';const sid=admin?v.sid:ui.user.sid;const st=staffById(sid);if(!st){toast('Choose a staff member');return}
+    if(v.to<v.from){toast('"To" date must be on or after "From" date');return}
+    if(!admin&&v.from<today()){toast('A shift change must be requested in advance');return}
+    const end=toMin(v.start)+shiftLen(st);if(end>1439){toast('The shift must end by midnight. Pick an earlier start time.');return}
+    const x={sid,from:v.from,to:v.to,start:v.start,end:fromMin(end),reason:v.reason.trim(),status:admin?'approved':'pending',applied:today(),createdMs:Date.now()};if(admin){x.by=meName();x.decidedAt=stamp()}
+    const ok=await run(async()=>{await addDoc(collection(db,'shifts'),x);log(sid,(admin?'Shift set by '+meName():'Requested shift change')+': '+t12(x.start)+'–'+t12(x.end)+' on '+fdshort(x.from)+(x.to!==x.from?' – '+fdshort(x.to):''));return true},admin?'Shift change saved':'Shift change request sent');
     if(ok){ui.modal=null;render()}return}
   if(k==='holiday'){if(S.holidays.some(h=>h.date===v.date)){toast('There is already a holiday on this date');return}
     await run(()=>setDoc(doc(db,'holidays',v.date),{date:v.date,name:v.name.trim()}),'Holiday added');f.reset();return}
